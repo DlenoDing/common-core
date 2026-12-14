@@ -62,31 +62,7 @@ class ApiOutLog
                 $post              = self::truncateLogBody(self::stringifyLogValue($post), $outputLog->maxPostLength);
                 $result            = self::truncateLogBody($result, $outputLog->maxResponseLength);
 
-                $allowHeaders = config('app.ac_allow_headers', []);
-                array_walk($allowHeaders, function (&$val) {
-                    $val = strtolower($val);
-                });
-                //敏感头过滤清单走业务 config('app.filter_headers')(便于排查时按需单独开关某个头);
-                //包内仅给最小兜底默认,client-token/authorization/cookie 等由业务在 app.filter_headers 里配置。
-                $filterHeaders = config('app.filter_headers', [
-                    'content-type',
-                    'client-key',
-                    'client-timestamp',
-                    'client-nonce',
-                    'client-sign',
-                    'client-accesskey',
-                ]);
-                array_walk($filterHeaders, function (&$val) {
-                    $val = strtolower($val);
-                });
-                $allowHeaders = array_diff($allowHeaders, $filterHeaders);
-                foreach ($headers as $key => $val) {
-                    unset($headers[$key]);
-                    $key = strtolower($key);
-                    if (in_array($key, $allowHeaders)) {
-                        $headers[$key] = is_array($val) ? join('; ', $val) : $val;
-                    }
-                }
+                $headers = self::filterLogHeaders($headers);
 
                 $server = config('app_name') . '(' . Server::getIpAddr() . ')';
 
@@ -123,6 +99,37 @@ class ApiOutLog
                       );
             }
         );
+    }
+
+    /**
+     * 挑出要写进输出日志的请求头（键转小写，多值用 "; " 连接）。
+     * 记录 app.log_headers 列出的头，排除 app.filter_headers 列出的敏感头。
+     * @param array $headers 请求头（PSR-7 getHeaders() 格式）
+     * @param string[] $extraAllow 额外记录的头（如 WS 的 Client-ReqId）
+     */
+    public static function filterLogHeaders(array $headers, array $extraAllow = []): array
+    {
+        $allowHeaders = config('app.log_headers', []);
+        $allowHeaders = array_merge(is_array($allowHeaders) ? array_values($allowHeaders) : [], $extraAllow);
+        //敏感头过滤清单走业务 config('app.filter_headers')(便于排查时按需单独开关某个头);
+        //包内仅给最小兜底默认,client-token/authorization/cookie 等由业务在 app.filter_headers 里配置。
+        $filterHeaders = config('app.filter_headers', [
+            'content-type',
+            'client-key',
+            'client-timestamp',
+            'client-nonce',
+            'client-sign',
+            'client-accesskey',
+        ]);
+        $allowHeaders = array_diff(array_map('strtolower', $allowHeaders), array_map('strtolower', (array) $filterHeaders));
+        $result       = [];
+        foreach ($headers as $key => $val) {
+            $key = strtolower((string) $key);
+            if (in_array($key, $allowHeaders)) {
+                $result[$key] = is_array($val) ? join('; ', $val) : $val;
+            }
+        }
+        return $result;
     }
 
     private static function getOutputLogAnnotation(ReflectionMethod $method): OutputLog

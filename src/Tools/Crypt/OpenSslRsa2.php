@@ -45,8 +45,10 @@ class OpenSslRsa2
     private static function chunkEncrypt($dataContent, string $key, bool $usePrivate)
     {
         $key      = self::pem($key, $usePrivate);
-        $keyBytes = self::keyBytes($key, $usePrivate);
-        if ($keyBytes <= 0) {
+        //密钥只解析一次(按 PEM 内容缓存在 worker 内),各分块共用同一个密钥对象
+        $res      = $usePrivate ? OpenSslKeyCache::privateKey($key) : OpenSslKeyCache::publicKey($key);
+        $keyBytes = intdiv(OpenSslKeyCache::bits($key, $usePrivate), 8);
+        if ($res === false || $keyBytes <= 0) {
             return false;
         }
         $chunk     = $keyBytes - 11;          //PKCS1 v1.5 单块最大明文 = 密钥字节数 - 11
@@ -55,8 +57,8 @@ class OpenSslRsa2
         for ($pos = 0; $pos < $total; $pos += $chunk) {
             $part = substr((string) $dataContent, $pos, $chunk);
             $ok   = $usePrivate
-                ? openssl_private_encrypt($part, $out, $key)
-                : openssl_public_encrypt($part, $out, $key);
+                ? openssl_private_encrypt($part, $out, $res)
+                : openssl_public_encrypt($part, $out, $res);
             if (!$ok) {
                 return false;
             }
@@ -72,8 +74,10 @@ class OpenSslRsa2
     private static function chunkDecrypt($encrypted, string $key, bool $usePrivate)
     {
         $key      = self::pem($key, $usePrivate);
-        $keyBytes = self::keyBytes($key, $usePrivate);
-        if ($keyBytes <= 0) {
+        //密钥只解析一次(按 PEM 内容缓存在 worker 内),各分块共用同一个密钥对象
+        $res      = $usePrivate ? OpenSslKeyCache::privateKey($key) : OpenSslKeyCache::publicKey($key);
+        $keyBytes = intdiv(OpenSslKeyCache::bits($key, $usePrivate), 8);
+        if ($res === false || $keyBytes <= 0) {
             return false;
         }
         //去空白后严格 base64 解码:非法字符 → false(与 OpenSslRsa 的非法即 false 一致)
@@ -87,8 +91,8 @@ class OpenSslRsa2
         for ($pos = 0; $pos < $total; $pos += $keyBytes) {   //密文一块 = 密钥字节数
             $block = substr($bin, $pos, $keyBytes);
             $ok    = $usePrivate
-                ? openssl_private_decrypt($block, $out, $key)
-                : openssl_public_decrypt($block, $out, $key);
+                ? openssl_private_decrypt($block, $out, $res)
+                : openssl_public_decrypt($block, $out, $res);
             if (!$ok) {
                 return false;
             }
@@ -122,18 +126,4 @@ class OpenSslRsa2
         return "-----BEGIN {$label}-----\n{$wrapped}-----END {$label}-----\n";
     }
 
-    /**
-     * 由密钥推导其字节数(位数/8),用于分块。
-     * @return int 失败返回 0
-     */
-    private static function keyBytes(string $key, bool $usePrivate): int
-    {
-        $res = $usePrivate ? openssl_pkey_get_private($key) : openssl_pkey_get_public($key);
-        if ($res === false) {
-            return 0;
-        }
-        $details = openssl_pkey_get_details($res);
-        $bits    = $details['bits'] ?? 0;
-        return intval($bits / 8);
-    }
 }

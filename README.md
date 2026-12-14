@@ -21,23 +21,42 @@
 ## 安装
 
 ```bash
-composer require dleno/common-core:~3.2.0
+composer require dleno/common-core:~3.2.6
 ```
 
 安装后包内 `ConfigProvider` 会自动生效：
 
 - 扫描 `src/` 下的注解。
 - 自动加载 `src/common/Functions.php` 全局函数。
-- 通过 `dleno/hyperf-env-multi` 显式加载环境文件：先加载 `.env`，再按 `APP_ENV` 加载 `.env.<APP_ENV>`，环境文件中的同名变量以后者为准。
+- 通过 `dleno/hyperf-env-multi` 显式加载环境文件：先加载 `.env`，再按 `APP_ENV` 加载 `.env.<APP_ENV>`，环境文件中的同名变量以后者为准；进程启动时就有的环境变量（镜像 ENV、容器注入）优先于两个文件（hyperf-env-multi 3.2.2 起）。
 - 注入部分基础 dependencies。
 - 按 `ENABLE_HTTP` / `ENABLE_WS` 自动注入 HTTP / WS 基础中间件。
-- 提供 WebSocket 配置发布模板，可通过 `vendor:publish` 写入 `config/autoload/websocket.php`。
+- 提供 WebSocket、CORS（`cors.php`）、HttpClient（`http_client.php`）配置发布模板，可通过 `vendor:publish` 写入 `config/autoload/`。
 
 发布配置：
 
 ```bash
 php bin/hyperf.php vendor:publish dleno/common-core
 ```
+
+## 升级到 3.2.6
+
+版本前两位跟随 Hyperf（仍是 Hyperf 3.2）。3.2.6 新增可配置项和钩子，并把各项目在 PHP 8.4 升级中各自实现的通用部分收进包里；依赖 `dleno/hyperf-env-multi` `~3.2.2`、`dleno/dingtalk` `~3.2.1`。业务项目不提交 composer.lock，约束为 `~3.2` 的项目下次构建就会自动装上本版本，所以项目必须与本版本同时升级（约束改到 `~3.2.6`、按下文迁移配置），不保留旧写法的兼容。
+
+行为变化（升级前逐项核对）：
+
+- **环境变量优先级**：进程启动时的环境变量优先于 `.env.<APP_ENV>`（之前后者会覆盖容器注入的同名变量）。升级前对比容器/编排注入的变量名与 `.env.<APP_ENV>` 的键，有重叠的确认以容器值为准是否正确。
+- **协程 HTTP 连接超时**：`HttpClient` 协程路径默认 `connect_timeout` 5 秒（之前跟随整体 `timeout`），与 curl 路径、连接池一致。
+
+新增（默认不改变行为）：
+
+- `HttpClient` 的 `get` / `post` / `put` / `delete` / `patch` / `coRequest` / `curlRequest` 末尾可传 `array $options`（`curlRequest` 的 `$options` 在 `$verify` 之后）（Swoole 客户端 set 选项；`postInternal`、`*Pooled` 没有这个参数，池的传输参数走池配置 `transport`，SDK 用 `requestSdkPooled` 的 `$transport`），并可在 `http_client.transport.default` / `http_client.transport.hosts` 按域名配置传输参数，例如 `ssl_ecdh_curve`。curl 路径映射 `connect_timeout`、`ssl_ecdh_curve`、`ssl_cafile`。
+- `Tools\Crypt\OpenSslKeyCache`：worker 内按 PEM 内容缓存解析后的密钥对象（TTL、上限可配，`crypt.key_cache.ttl` / `crypt.key_cache.max_entries`）；`OpenSslRsa` / `OpenSslRsa2` 分块加解密改为每次调用只解析一次密钥。
+- 请求解密 / 响应加密的步骤钩子：`isDataCryptEnabled()`、`clientAesKey()`、`onDecryptFailure()`、`dataCryptCipher()`；`shouldWriteLog()`、`shouldEncryptOutput()`、`outputAesKey()`、`outputCipher()`、`onEncryptFailure()`。AES 算法由 `crypt.aes.cipher` 配置（默认 `AES-256-CBC`）。
+- `InitMiddleware` 的 CORS 由 `config/autoload/cors.php` 配置：`mode=reflect`（默认，按请求 Origin 回写，与之前一致）或 `static`（固定 `allow_origin`），以及 `options_status`、`options_update_context`。
+- 跨域与日志的请求头配置分开：跨域用 `cors.allow_origins` / `cors.allow_methods` / `cors.allow_headers`；接口和 WS 输出日志记录哪些请求头用 `app.log_headers`（与 `app.filter_headers` 配合）。不再读旧的 `app.ac_allow_origins` / `app.ac_allow_methods` / `app.ac_allow_headers`：升级时把旧的 `ac_allow_headers` 拆成 `cors.allow_headers` 和 `app.log_headers` 两份，`ac_allow_origins` 改为 `cors.allow_origins`，然后删除旧键（未迁移时跨域 Allow-Headers 只剩 Content-Type，接口日志不记请求头，WS 日志只记 `Client-ReqId`）。
+- `BaseQueueConsumer::$timeoutRecovery`：运行期间周期恢复 timeout 通道（默认关闭；还要 `$reloadChannel` 里有 `timeout` 才生效）。
+- `ApiOutputAspect` 取不到密钥（`outputAesKey()` 返回 `false`）时与之前相同输出 `Encrypt Error`，空字符串照常加密；取密钥抛异常或取不到密钥时默认记 `ENCRYPT` 警告日志（与之前一样），覆写 `onEncryptFailure()` 的项目不再记，需要时从 `Context::get(ApiOutputAspect::CTX_ENCRYPT_ERROR)` 取异常。
 
 ## 从 3.1 升级
 
@@ -174,7 +193,7 @@ return [
 - HTTP 请求初始化、语言/时区/traceId 等上下文处理。
 - 路由分发增强和请求对象替换。
 - AutoController 请求方式控制：方法级 `#[AllowMethods]` 优先，其次类级 `AutoController(defaultMethods)`、`config('app.default_allow_methods')`、默认 `['POST', 'GET']`；包含 `GET` 时自动补 `HEAD`，`OPTIONS` 预检由 `InitMiddleware` 统一处理。
-- 模块前置中间件提供签名校验、请求解密、登录校验和防重放钩子。`AbstractModuleBeforeMiddleware` 封装流程，`DefaultModuleBeforeMiddleware` 提供默认钩子实现，业务通常继承默认实现后在 `dependencies.php` 绑定抽象基类来接管。该中间件只处理已命中路由（`FOUND`）且处理器为注解控制器（`#[AutoController]` / `#[Controller]`）的请求，`config/routes.php` 里的闭包路由（健康检查、favicon 等）不做签名/解密/登录校验；`NOT_FOUND` / `METHOD_NOT_ALLOWED` 会放行给管线末端 `CoreMiddleware` 返回 404 / 405，避免未知路由被误判为签名错误。请求解密后的参数会随请求向下传递，控制器可直接取用；解密失败返回 400。
+- 模块前置中间件提供签名校验、请求解密、登录校验和防重放钩子（请求解密各步骤的钩子见上文「升级到 3.2.6」）。`AbstractModuleBeforeMiddleware` 封装流程，`DefaultModuleBeforeMiddleware` 提供默认钩子实现，业务通常继承默认实现后在 `dependencies.php` 绑定抽象基类来接管。该中间件只处理已命中路由（`FOUND`）且处理器为注解控制器（`#[AutoController]` / `#[Controller]`）的请求，`config/routes.php` 里的闭包路由（健康检查、favicon 等）不做签名/解密/登录校验；`NOT_FOUND` / `METHOD_NOT_ALLOWED` 会放行给管线末端 `CoreMiddleware` 返回 404 / 405，避免未知路由被误判为签名错误。请求解密后的参数会随请求向下传递，控制器可直接取用；解密失败返回 400。
 
 示例：
 
@@ -254,7 +273,7 @@ return [
 主要能力：
 
 - `BaseJob` 统一队列 Job 基类。
-- `BaseQueueConsumer` 统一消费进程基类。
+- `BaseQueueConsumer` 统一消费进程基类。启动时按 `$reloadChannel` 恢复 `$reloadCount` 轮；子类设 `protected bool $timeoutRecovery = true` 且 `$reloadChannel` 含 `timeout` 时，运行期间每隔 `handle_timeout + 2` 秒再恢复一次 timeout 通道（只恢复 timeout，不重投 failed），用于长期不重启的消费进程。执行时间超过 `handle_timeout` 的任务会被再执行一次，开启前确认任务可重入。
 - `BaseDriverFactory` 支持动态队列驱动配置。
 - `AsyncQueue::push()` 会按 Job 的 queue 自动选择对应 driver。
 - 支持静态队列和按服务器动态队列。
@@ -395,9 +414,11 @@ Hyperf\Contract\NormalizerInterface::class => new Hyperf\Serializer\SerializerFa
   - 维护只借用空闲连接，补建失败按轮次采用 2/4/8/16/30 秒退避，同一轮多条失败只计一次；已有连接的心跳不随补建退避停止，也不改变补建退避；上一批补建全部结束前不派发新批次，防错峰超时架空退避；探活响应必须完整且连接可继续使用，HTTP 状态本身不是业务或健康成功判断。`ElasticHttpPool::statistics()` 提供进程内 live/idle/busy、保底满足情况、补建失败轮数（maintenanceFailures）和维护运行状态。维护协程创建遇到容量上限时不阻断当前业务，计数／连接正常归还，后续业务再尝试启动。维护异常按 ERROR 记录，不永久关闭池；下一次业务可重启维护并继续复用健康连接。新建业务连接成功或业务补足内部保底时清除历史补建退避，旧探活结果不回写该状态。随 worker 退出关闭空闲连接，业务连接在请求完成后关闭。
   - 禁用重定向及底层重发（`max_retries=0`，不允许配置覆盖）；正常 4xx/5xx 保留状态与正文。Swoole 6.1 返回 1xx 时无法继续收取该请求的最终响应，按结果未确认返回 errCode=-1 并关闭连接，不回池、不重发。失败连接及有残留可读数据的空闲连接立即关闭，不允许 TLS EOF 后被再次判定可用，本次请求不补发；协程池多值 Header 按 HTTP 列表合并（Cookie 分号、其他逗号），默认头按大小写无关覆盖；HTTP 方法按合法 token 检查，阻止请求行空格／换行注入；Header 的 CR/LF 在发送前拒绝，避免破坏请求边界；下一次独立业务可新建。业务配置／代码异常继续抛出，后台维护异常按 ERROR 记录。请求超时、读写超时、同步收响应、keep-alive、Header 小写和零重试不允许 transport 配置覆盖。内部协程响应头维持多值数组格式，非协程 cURL 分支保持原格式。内部 TLS 强制验证证书和主机名；普通渠道默认同样验证，SDK 用 `requestSdkPooled` 保留自身 Header 和显式 TLS 设置。
   - HTTPS 默认验证受信任证书链及目标主机名：连接池、普通协程请求和非协程 cURL 三条路径一致；不允许自签名证书。使用系统 CA，无需逐个保存渠道证书。cURL 的显式 verify 参数和池的显式传输配置仍按调用契约保留，但不能将关闭校验作为一般网络错误的兜底。连接超时 5 秒与校验开关独立。SDK 专有传输仍须核对其自身配置。
+  - 传输参数可按域名配置（`config/autoload/http_client.php` 的 `transport.default` / `transport.hosts`），也可在单次调用末尾传 `$options`；优先级：调用参数 > hosts > 池配置 transport > default > 内置默认。连接池强制项（超时、keep-alive、ssl_host_name 等）不能被覆盖。典型用法：OpenSSL 3.5 默认在 ClientHello 中携带抗量子密钥交换组，首包约 1.5 KB，个别对端会重置连接，可对该域名设 `ssl_ecdh_curve => 'X25519:P-256:P-384'`。
   - 非协程路径保持原生 curl 单次请求，不使用连接池。签名、AES/RSA、nonce、业务身份由调用方负责。应用接入前先发布包含新方法的本包再更新依赖，不能先发布调用新方法的应用。
   - `php examples/internal-http-pool-check.php /path/to/app/vendor/autoload.php` 覆盖 TCP 复用、64 路并发、Header/body/Cookie 隔离、状态、禁用重定向、超时／断连不重发；`elastic-http-pool-check.php` 覆盖真实活动保底、64 路扩容、超额回收和内部预热。`http-pool-capacity-check.php` 在实际框架错误处理器下覆盖协程容量耗尽及恢复；`http-pool-tls-check.php` 覆盖正常 TLS 1.3 复用和无 close_notify 的 TCP FIN 重复检查。`http-pool-floor-check.php` 覆盖补足保底失败后独立请求仍使用健康连接；`http-pool-maintenance-check.php` 注入协调器异常，覆盖维护故障记录、恢复和 TCP 复用。`http-pool-stagger-check.php` 以错峰关闭／延迟响应验证补建批次不重叠及退避正确。`http-pool-clock-check.php` 模拟墙钟回拨，确认池内时序与 TCP 复用不受影响。`http-pool-timeout-check.php` 覆盖同一 TCP 上长短请求的独立超时。均仅回环，不代表生产吞吐或渠道验收。
 - `OpenSslCrypt`: AES/DES 对称加解密。
+- `OpenSslKeyCache`: worker 内按 PEM 内容缓存解析后的密钥对象和位数，失败不缓存。
 - `OpenSslRsa` / `OpenSslRsa2`: RSA 分块加解密。两者协议不同——`OpenSslRsa` 密文为 hex（偏长），`OpenSslRsa2` 密文为 base64（约短一半）。接口加密的 `Client-Key`（AES 密钥）解密走 `OpenSslRsa2`，客户端须使用同款算法加密。
 - `CheckVal` / `CheckParams`: 常用格式校验和参数校验。
 - `Client` / `Server`: 客户端信息、IP、设备、语言、路由、traceId 等辅助。
@@ -484,10 +505,16 @@ WebSocket：
 
 ## 测试与校验
 
-本包当前 `composer test` 执行 PHP 语法检查，覆盖 `src`、`publish`、`examples`：
+本包 `composer test` 执行 PHP 语法检查，覆盖 `src`、`publish`、`examples`：
 
 ```bash
 composer test
+```
+
+单元测试（PHPUnit 11 + co-phpunit，`tests/Unit`，不连数据库、Redis、MQ；含本机回环 TLS 握手用例）：
+
+```bash
+composer test:unit
 ```
 
 Composer 文件校验：

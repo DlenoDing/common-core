@@ -14,8 +14,8 @@
         "ext-simplexml": "*",
         "ext-swoole": ">=6.2",
         "ext-xml": "*",
-        "dleno/dingtalk": "~3.2.0",
-        "dleno/hyperf-env-multi": "~3.2.0",
+        "dleno/dingtalk": "~3.2.1",
+        "dleno/hyperf-env-multi": "~3.2.2",
         "hashids/hashids": "^4.1",
         "hyperf/amqp": "~3.2.0",
         "hyperf/async-queue": "~3.2.0",
@@ -71,7 +71,15 @@
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.0",
         "phpstan/phpstan": "^1.12",
-        "swoole/ide-helper": "^6.2"
+        "swoole/ide-helper": "^6.2",
+        "phpunit/phpunit": "^11.0",
+        "mockery/mockery": "^1.6",
+        "hyperf/testing": "~3.2.0"
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Dleno\\CommonCore\\Tests\\": "tests/Unit/"
+        }
     },
     "autoload": {
         "psr-4": {
@@ -96,6 +104,7 @@
     "scripts": {
         "cs-fix": "php-cs-fixer fix $1",
         "analyse": "phpstan analyse --memory-limit 1G -c phpstan.neon",
-        "test": "find src publish examples -name '*.php' -print0 | xargs -0 -n1 php -l"
+        "test": "find src publish examples -name '*.php' -print0 | xargs -0 -n1 php -l",
+        "test:unit": "co-phpunit -c phpunit.xml --colors=always"
     }
 }

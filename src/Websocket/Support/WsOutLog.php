@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Dleno\CommonCore\Websocket\Support;
 
 use Dleno\CommonCore\Tools\Client;
+use Dleno\CommonCore\Tools\Output\ApiOutLog;
 use Hyperf\HttpServer\Response;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Context\Context;
@@ -44,27 +45,7 @@ class WsOutLog
                 $reqId                   = Context::get(RequestConf::REQUEST_REQ_ID, '0');
                 $headers['Client-ReqId'] = $reqId;
 
-                $allowHeaders   = config('app.ac_allow_headers', []);
-                $allowHeaders[] = 'Client-ReqId';
-                array_walk($allowHeaders, function (&$val) {
-                    $val = strtolower($val);
-                });
-                //敏感头过滤清单走业务 config('app.filter_headers')(便于排查时按需单独开关某个头);
-                //包内仅给最小兜底默认,client-token/authorization/cookie 等由业务在 app.filter_headers 里配置。
-                $filterHeaders = config('app.filter_headers', [
-                    'content-type', 'client-key', 'client-timestamp', 'client-nonce', 'client-sign', 'client-accesskey',
-                ]);
-                array_walk($filterHeaders, function (&$val) {
-                    $val = strtolower($val);
-                });
-                $allowHeaders = array_diff($allowHeaders, $filterHeaders);
-                foreach ($headers as $key => $val) {
-                    unset($headers[$key]);
-                    $key = strtolower($key);
-                    if (in_array($key, $allowHeaders)) {
-                        $headers[$key] = is_array($val) ? join('; ', $val) : $val;
-                    }
-                }
+                $headers = ApiOutLog::filterLogHeaders($headers, ['Client-ReqId']);
 
                 $server = config('app_name') . '(' . Server::getIpAddr() . ')';
                 //用 has() 判定是否走过消息路由(decode 设过 reqId):合法 reqId 可为 '0'/0,不能用真值判断。

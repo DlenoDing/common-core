@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Dleno\CommonCore\Middleware\Http;
 
+use Dleno\CommonCore\Conf\GlobalConf;
+use Dleno\CommonCore\Conf\RcodeConf;
+use Dleno\CommonCore\Exception\Http\HttpException;
+use Dleno\CommonCore\Tools\ApiServer;
+use Dleno\CommonCore\Tools\Check\CheckVal;
 use Psr\Http\Message\ServerRequestInterface;
 
 use function Hyperf\Config\config;
@@ -56,5 +61,30 @@ class DefaultModuleBeforeMiddleware extends AbstractModuleBeforeMiddleware
     protected function signExpire(): int
     {
         return (int) config('app.sign_expire', 300);
+    }
+
+    /**
+     * 默认解密开关：config('app.api_data_crypt') 开启且未命中加密白名单。
+     */
+    protected function isDataCryptEnabled($whiteVal): bool
+    {
+        return (bool) config('app.api_data_crypt') && !CheckVal::checkInStatus(GlobalConf::WHITE_TYPE_ENCRYPT, $whiteVal);
+    }
+
+    /**
+     * 默认 AES key：Client-Key 头经 crypt.rsa.private_key 解出。
+     * @return string|false
+     */
+    protected function clientAesKey()
+    {
+        return ApiServer::getClientAesKey();
+    }
+
+    /**
+     * 默认失败处理：任何失败都拒绝（400 Bad Request）。
+     */
+    protected function onDecryptFailure(string $reason, bool $isCheck): void
+    {
+        throw new HttpException('Bad Request', RcodeConf::ERROR_BAD);
     }
 }

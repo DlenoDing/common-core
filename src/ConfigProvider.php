@@ -97,13 +97,26 @@ class ConfigProvider
                 //此处给出包内默认具体实现（checkAuth no-op）。业务在 app dependencies.php 把抽象类绑到自己的子类即接管。
                 AbstractModuleBeforeMiddleware::class => DefaultModuleBeforeMiddleware::class,
             ],
-            //安装时自动发布的配置模板(vendor:publish);destination 已存在则不覆盖,业务可自由修改。
+            //配置模板:执行 php bin/hyperf.php vendor:publish dleno/common-core 时生成;destination 已存在则不覆盖。
+            //模板文件不存在时各项按代码里的默认值运行(与发布前行为一致)。
             'publish'      => [
                 [
                     'id'          => 'websocket',
                     'description' => 'WS 业务可控配置(前缀 / 队列 / 独立控制队列 / presence / 在线检查 等调优旋钮)。',
                     'source'      => __DIR__ . '/../publish/websocket.php',
                     'destination' => BASE_PATH . '/config/autoload/websocket.php',
+                ],
+                [
+                    'id'          => 'cors',
+                    'description' => '跨域响应头(reflect/static 模式、Allow-Methods、OPTIONS 状态码)。',
+                    'source'      => __DIR__ . '/../publish/cors.php',
+                    'destination' => BASE_PATH . '/config/autoload/cors.php',
+                ],
+                [
+                    'id'          => 'http_client',
+                    'description' => 'HttpClient 传输参数(按域名的 Swoole 客户端选项,如 ssl_ecdh_curve)与连接池配置。',
+                    'source'      => __DIR__ . '/../publish/http_client.php',
+                    'destination' => BASE_PATH . '/config/autoload/http_client.php',
                 ],
             ],
             'annotations'  => [

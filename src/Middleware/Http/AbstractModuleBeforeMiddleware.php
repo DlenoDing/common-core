@@ -84,6 +84,36 @@ abstract class AbstractModuleBeforeMiddleware implements MiddlewareInterface
      */
     abstract protected function signExpire(): int;
 
+    /** 解密失败原因：取不到本请求的 AES key */
+    public const DECRYPT_KEY_MISSING = 'key_missing';
+
+    /** 解密失败原因：AES 解密失败（密文损坏 / key 不对） */
+    public const DECRYPT_FAILED = 'decrypt_failed';
+
+    /** 解密失败原因：需要校验时请求体是明文、解密失败或解不出参数 */
+    public const DECRYPT_INVALID_BODY = 'invalid_body';
+
+    /**
+     * 本请求是否解密请求体（钩子契约，默认实现见 DefaultModuleBeforeMiddleware = config('app.api_data_crypt') 且未命中加密白名单）。
+     * 按应用决定开关的项目应先判白名单再查应用配置（白名单接口可能不带应用标识）。
+     */
+    abstract protected function isDataCryptEnabled($whiteVal): bool;
+
+    /**
+     * 本请求的 AES key（钩子契约，默认实现见 DefaultModuleBeforeMiddleware = ApiServer::getClientAesKey()）。
+     * 取不到返回空串或 false；需要直接给客户端的错误可在这里抛出。
+     * @return string|false
+     */
+    abstract protected function clientAesKey();
+
+    /**
+     * 解密失败处理（钩子契约，默认实现见 DefaultModuleBeforeMiddleware = 一律抛 Bad Request）。
+     * 抛异常即拒绝请求；正常返回则按 dataDecryption 的规则继续。
+     * @param string $reason self::DECRYPT_* 之一
+     * @param bool $isCheck 是否需要校验（非 debug 且未命中加密白名单）
+     */
+    abstract protected function onDecryptFailure(string $reason, bool $isCheck): void;
+
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         //路由分发已在中间件管线之前完成（Server::onRequest 先 coreMiddleware->dispatch() 写入 Dispatched，再跑中间件），
@@ -143,49 +173,59 @@ abstract class AbstractModuleBeforeMiddleware implements MiddlewareInterface
     }
 
     /**
-     * 接口数据解密
+     * 接口数据解密。
+     *
+     * 流程固定，差异点交给钩子（默认实现见 DefaultModuleBeforeMiddleware = 读 config、任何失败都拒绝）：
+     *   - isDataCryptEnabled($whiteVal)：是否解密（含白名单判断，项目可按应用配置决定）；
+     *   - clientAesKey()：本请求的 AES key（异常原样上抛）；算法读 config('crypt.aes.cipher')，缺省 AES-256-CBC；
+     *   - onDecryptFailure($reason, $isCheck)：失败处理，抛异常即拒绝；正常返回则按下列规则继续：
+     *       key_missing    → 仍用取到的（空）key 解密；
+     *       decrypt_failed → 请求体按空处理，再进入 invalid_body 判断；
+     *       invalid_body   → 只在 $isCheck 时触发（明文 / 解密失败 / 解不出 JSON），返回即放行为空参数。
+     * $isCheck = 非（非正式环境带 Client-Debug）且未命中加密白名单。
      */
     protected function dataDecryption($whiteVal)
     {
-        //关闭加密功能
-        if (!config('app.api_data_crypt')) {
-            return;
-        }
-        //白名单
-        if (CheckVal::checkInStatus(GlobalConf::WHITE_TYPE_ENCRYPT, $whiteVal)) {
+        if (!$this->isDataCryptEnabled($whiteVal)) {
             return;
         }
         $request     = get_inject_obj(RequestInterface::class);
         $postRawBody = $request->getBody()
                                ->getContents();
+        $isCheck     = !((!Server::isProd() && get_header_val('Client-Debug')) ||
+                         CheckVal::checkInStatus(GlobalConf::WHITE_TYPE_ENCRYPT, $whiteVal));
         //加密数据处理
         $isJson = CheckVal::isJson($postRawBody);
         if (!$isJson && !empty($postRawBody)) {
             //获取当前请求的aes key
-            $aesKey = ApiServer::getClientAesKey();
+            $aesKey = $this->clientAesKey();
             if (empty($aesKey)) {
-                throw new HttpException('Bad Request', RcodeConf::ERROR_BAD);
+                $this->onDecryptFailure(self::DECRYPT_KEY_MISSING, $isCheck);
             }
             //aes解密$rawBody
-            $postRawBody = OpenSslCrypt::decrypt($postRawBody, $aesKey);
-            //解密失败(密文损坏 / AES key 不对)直接拒绝，不能当作空请求放行。
-            //注：OpenSSL 3.2+ 对篡改的 Client-Key 做 RSA 隐式拒绝，会返回随机 key 而不是失败，最终也落在这里。
+            //注：OpenSSL 3.2+ 对篡改的 Client-Key 做 RSA 隐式拒绝，会返回随机 key 而不是失败，最终落在解密失败或解不出 JSON。
+            $postRawBody = OpenSslCrypt::decrypt($postRawBody, (string) $aesKey, $this->dataCryptCipher());
             if ($postRawBody === false) {
-                throw new HttpException('Bad Request', RcodeConf::ERROR_BAD);
+                $this->onDecryptFailure(self::DECRYPT_FAILED, $isCheck);
             }
         }
         $post = $postRawBody ? json_to_array($postRawBody) : [];
-        //!(非正式环境debug||白名单)
-        if (!((!Server::isProd() && get_header_val('Client-Debug')) ||
-              CheckVal::checkInStatus(GlobalConf::WHITE_TYPE_ENCRYPT, $whiteVal))) {
-            //是明文||不是明文但不能解密（空忽略）
-            if ($isJson || (!$isJson && !empty($postRawBody) && empty($post))) {
-                throw new HttpException('Bad Request', RcodeConf::ERROR_BAD);
-            }
+        //需要校验时：是明文 || 解密失败 || 不是明文但解不出参数（空忽略）
+        if ($isCheck && ($isJson || $postRawBody === false || (!$isJson && !empty($postRawBody) && empty($post)))) {
+            $this->onDecryptFailure(self::DECRYPT_INVALID_BODY, $isCheck);
         }
         //将解密后的参数赋值给request parsedBody
         $request = $request->withParsedBody($post);
         Context::set(ServerRequestInterface::class, $request);
+    }
+
+    /**
+     * 请求/响应 AES 算法：config('crypt.aes.cipher')，缺省 AES-256-CBC。
+     */
+    protected function dataCryptCipher(): string
+    {
+        $cipher = config('crypt.aes.cipher');
+        return is_string($cipher) && $cipher !== '' ? $cipher : OpenSslCrypt::AES_256_CBC;
     }
 
     /**

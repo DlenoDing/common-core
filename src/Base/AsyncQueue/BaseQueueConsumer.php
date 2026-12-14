@@ -8,6 +8,7 @@ use Hyperf\AsyncQueue\Driver\DriverInterface;
 use Hyperf\Contract\ConfigInterface;
 use Hyperf\Contract\StdoutLoggerInterface;
 use Hyperf\Process\AbstractProcess;
+use Dleno\CommonCore\Tools\Logger;
 use Hyperf\Process\ProcessManager;
 use Psr\Container\ContainerInterface;
 
@@ -24,6 +25,14 @@ class BaseQueueConsumer extends AbstractProcess
     protected array $reloadChannel = [];
 
     protected int $reloadCount = 3;
+
+    /**
+     * 运行期间是否周期恢复 timeout 通道（默认关闭）。
+     * 启动恢复只在启动后跑 $reloadCount 轮；开启后每隔 (handle_timeout + 2) 秒再把 timeout 通道里的任务放回等待队列，
+     * 用于长期运行、不常重启的消费进程。只恢复 timeout（不重投已耗尽的 failed），且仅当 $reloadChannel 含 timeout 时生效。
+     * 注意：执行时间超过 handle_timeout 的任务会被判超时并在恢复后再执行一次，开启前要确认任务可重入或 handle_timeout 足够长。
+     */
+    protected bool $timeoutRecovery = false;
 
     public function __construct(ContainerInterface $container)
     {
@@ -61,7 +70,31 @@ class BaseQueueConsumer extends AbstractProcess
         //开始reload机制，处理发布时的中断任务
         $this->reloadChannels();
 
-        $this->driver->consume();
+        //运行期周期恢复 timeout 通道：关闭时不创建定时器
+        $timer = false;
+        if ($this->timeoutRecovery && in_array('timeout', $this->reloadChannel, true)) {
+            $interval = (intval($this->config['handle_timeout'] ?? 60) + 2) * 1000;
+            $timer    = \Swoole\Timer::tick($interval, function () {
+                if (!ProcessManager::isRunning()) {
+                    return;
+                }
+                try {
+                    $this->driver->reload('timeout');
+                } catch (\Throwable $error) {
+                    Logger::businessLog('QueueRecovery')->warning(
+                        'Timeout recovery failed',
+                        ['queue' => $this->queue, 'error' => $error->getMessage()]
+                    );
+                }
+            });
+        }
+        try {
+            $this->driver->consume();
+        } finally {
+            if ($timer !== false) {
+                \Swoole\Timer::clear($timer);
+            }
+        }
     }
 
     protected function reloadChannels($i = null)

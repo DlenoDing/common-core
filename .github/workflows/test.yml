@@ -25,4 +25,5 @@ jobs:
             find src -name "*.php" -print0 | xargs -0 -n1 php -l > /dev/null
             composer analyse
             composer test
+            composer test:unit
           '
