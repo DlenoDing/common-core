@@ -79,6 +79,7 @@ class InitMiddleware implements MiddlewareInterface
         rpc_context_set(RpcContextConf::TIMEZONE, $timezone);//时区
         rpc_context_set(RpcContextConf::LANGUAGE, $language);//语言
         rpc_context_set(RpcContextConf::CLIENT_IP, Client::getIP());//客户端IP
+        Context::set(Client::HTTP_IP_CONTEXT, true);
         rpc_context_set(RpcContextConf::CLIENT_DEVICE, Client::getDevice());//客户端设备号
 
         if (get_header_val('Client-Version', 0)) {
