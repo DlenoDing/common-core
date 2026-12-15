@@ -19,6 +19,8 @@ use Hyperf\Event\Annotation\Listener;
 use Hyperf\Event\Contract\ListenerInterface;
 use Hyperf\Utils\Arr;
 use Hyperf\Utils\Str;
+use Dleno\CommonCore\Conf\RequestConf;
+use Hyperf\Context\Context;
 
 /**
  * @Listener
@@ -37,6 +39,10 @@ class DbQueryExecutedListener implements ListenerInterface
      */
     public function process(object $event)
     {
+        //本次请求已标记不写任何日志（如登录已被锁定的请求）
+        if (Context::get(RequestConf::REQUEST_NO_LOG)) {
+            return;
+        }
         if ($event instanceof QueryExecuted) {
             $sql = $event->sql;
             if (strpos($sql, '`__transaction__`') === false) {

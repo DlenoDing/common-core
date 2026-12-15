@@ -27,5 +27,7 @@ class RequestConf
     const OUTPUT_HTML = '__OUTPUT_HTML__';
     //不记录api正常输出日志
     const OUTPUT_NO_LOG = '__OUTPUT_NO_LOG__';
+    //本次请求不写任何日志（接口、异常、SQL）
+    const REQUEST_NO_LOG = '__REQUEST_NO_LOG__';
 
 }
