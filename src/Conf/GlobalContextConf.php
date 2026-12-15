@@ -16,6 +16,8 @@ class GlobalContextConf
         \Hyperf\Contract\TranslatorInterface::class . '::locale',
         //rpc上下文
         \Hyperf\Rpc\Context::class . '::DATA',
+        //随 RPC 上下文里的客户端 IP 一起带进子协程，标明该 IP 由本次 HTTP 请求算出
+        \Dleno\CommonCore\Tools\Client::HTTP_IP_CONTEXT,
         //系统其它需要共享拷贝的上下文
         RpcContextConf::IN_RPC_SERVER,
         RequestConf::IN_HTTP_SERVER,
