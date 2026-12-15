@@ -44,6 +44,10 @@ class DbQueryExecutedListener implements ListenerInterface
      */
     public function process(object $event): void
     {
+        //本次请求已标记不写任何日志（如登录已被锁定的请求）
+        if (Context::get(RequestConf::REQUEST_NO_LOG)) {
+            return;
+        }
         if ($event instanceof QueryExecuted) {
             $mode = $this->resolveSqlLogMode();
             if ($mode === RequestConf::LOGGER_SQL_MODE_NONE) {

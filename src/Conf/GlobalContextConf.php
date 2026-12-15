@@ -30,6 +30,7 @@ class GlobalContextConf
         RequestConf::OUTPUT_NOT_FORMAT,
         RequestConf::OUTPUT_HTML,
         RequestConf::OUTPUT_NO_LOG,
+        RequestConf::REQUEST_NO_LOG,
         RequestConf::OUTPUT_TIME_CONVERSION_IGNORE_FIELDS,
         RequestConf::LOGGER_NO_SQL,
         //随 ApiServer 下沉的请求上下文(原 app ApiRequestConf)

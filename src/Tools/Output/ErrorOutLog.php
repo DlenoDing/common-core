@@ -6,6 +6,8 @@ use Dleno\DingTalk\Robot;
 use Hyperf\Coroutine\Coroutine;
 use Dleno\CommonCore\Tools\Logger;
 use Dleno\CommonCore\Tools\Server;
+use Dleno\CommonCore\Conf\RequestConf;
+use Hyperf\Context\Context;
 
 use function Hyperf\Config\config;
 
@@ -24,6 +26,10 @@ class ErrorOutLog
      */
     public static function writeLog($throwable, $level = self::LOG_INFO, $notice = true)
     {
+        //本次请求已标记不写任何日志（如登录已被锁定的请求）
+        if (Context::get(RequestConf::REQUEST_NO_LOG)) {
+            return;
+        }
         //协程内执行
         Coroutine::create(
             function () use ($throwable, $level, $notice) {

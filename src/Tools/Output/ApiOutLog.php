@@ -36,7 +36,7 @@ class ApiOutLog
         if (!$reflectionMethod->isPublic()) {
             return;
         }
-        if (Context::get(RequestConf::OUTPUT_NO_LOG)) {
+        if (Context::get(RequestConf::OUTPUT_NO_LOG) || Context::get(RequestConf::REQUEST_NO_LOG)) {
             return;
         }
         $outputLog = self::getOutputLogAnnotation($reflectionMethod);
