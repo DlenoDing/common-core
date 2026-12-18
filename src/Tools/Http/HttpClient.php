@@ -32,7 +32,7 @@ class HttpClient
      * @param string|array|object|null|false $data query 参数;字符串 '0'/数字 0 会作为有效查询值保留
      * @param array $header
      * @param int $timeout 秒;-1 表示协程客户端不超时,curl 路径 <=0 表示不设超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function get(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -50,7 +50,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function post(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -173,7 +173,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function put(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -191,7 +191,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function patch(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -209,7 +209,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function delete(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -231,7 +231,7 @@ class HttpClient
      * @param string $method HTTP 方法
      * @param array $header
      * @param int $timeout 秒；-1 表示不超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function coRequest(string $url, $data, $method = 'POST', array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -309,7 +309,7 @@ class HttpClient
      * @param string $method
      * @param array $header
      * @param int $timeout 秒；<=0 表示不设超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function curlRequest(string $url, $data, $method = 'POST', array $header = [], $timeout = self::DEFAULT_TIMEOUT, bool $verify = true, array $options = [])
@@ -358,6 +358,13 @@ class HttpClient
             }
             if ($ssl && !empty($transport['ssl_cafile'])) {
                 curl_setopt($ch, CURLOPT_CAINFO, (string) $transport['ssl_cafile']);
+            }
+            //客户端证书与私钥(内容而非文件路径,不落盘;仅 curl 路径支持)
+            if ($ssl && !empty($transport['ssl_cert_blob'])) {
+                curl_setopt($ch, CURLOPT_SSLCERT_BLOB, (string) $transport['ssl_cert_blob']);
+            }
+            if ($ssl && !empty($transport['ssl_key_blob'])) {
+                curl_setopt($ch, CURLOPT_SSLKEY_BLOB, (string) $transport['ssl_key_blob']);
             }
             //-----HEADER-----
             //头包含在输出中

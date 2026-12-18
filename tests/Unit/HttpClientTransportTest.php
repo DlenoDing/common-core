@@ -86,4 +86,25 @@ class HttpClientTransportTest extends TestCase
         $this->assertLessThan(600, $this->clientHelloLength($co([])));
         $this->assertLessThan(600, $this->clientHelloLength(fn (string $url) => HttpClient::curlRequest($url, '{}', 'POST', [], 2)));
     }
+
+    public function testCurlPathSendsClientCertificateFromMemory(): void
+    {
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $cert = openssl_csr_sign(openssl_csr_new(['commonName' => 'fixture'], $key), null, $key, 1);
+        openssl_x509_export($cert, $certPem);
+        openssl_pkey_export($key, $keyPem);
+
+        //有效证书与私钥：从内存加载后正常发出握手
+        $this->assertGreaterThan(0, $this->clientHelloLength(fn (string $url) => HttpClient::curlRequest($url, '{}', 'POST', [], 2, true,
+            ['ssl_cert_blob' => $certPem, 'ssl_key_blob' => $keyPem])));
+
+        //无效证书内容：curl 在握手前即报证书错误，证明选项确实生效
+        $server = new Socket(AF_INET, SOCK_STREAM, 0);
+        $server->bind('127.0.0.1', 0);
+        $server->listen(8);
+        $port = $server->getsockname()['port'];
+        $response = HttpClient::curlRequest("https://localhost:{$port}/x", '{}', 'POST', [], 2, true, ['ssl_cert_blob' => 'invalid', 'ssl_key_blob' => 'invalid']);
+        $server->close();
+        $this->assertSame(CURLE_SSL_CERTPROBLEM, $response['errCode']);
+    }
 }
