@@ -210,8 +210,9 @@ abstract class AbstractModuleBeforeMiddleware implements MiddlewareInterface
             }
         }
         $post = $postRawBody ? json_to_array($postRawBody) : [];
-        //需要校验时：是明文 || 解密失败 || 不是明文但解不出参数（空忽略）
-        if ($isCheck && ($isJson || $postRawBody === false || (!$isJson && !empty($postRawBody) && empty($post)))) {
+        //需要校验时：是明文 || 解密失败 || 不是明文且解不出 JSON（空忽略；解出空对象、空数组是合法的无参数请求）
+        if ($isCheck && ($isJson || $postRawBody === false
+                || (!empty($postRawBody) && empty($post) && !is_array(json_decode($postRawBody, true))))) {
             $this->onDecryptFailure(self::DECRYPT_INVALID_BODY, $isCheck);
         }
         //将解密后的参数赋值给request parsedBody

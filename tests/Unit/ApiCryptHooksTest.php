@@ -64,6 +64,21 @@ class ApiCryptHooksTest extends TestCase
         $this->assertSame([], $this->decrypt($m, 'anything'));
     }
 
+    /** 密文解出空对象、空数组是合法的无参数请求，放行；解出的不是 JSON（含 null）仍拒绝，明文 {} 仍拒绝。 */
+    public function testEmptyJsonIsAValidRequestWithoutParameters(): void
+    {
+        $this->setConfig('app.api_data_crypt', true);
+        $m = new DefaultModuleBeforeMiddleware();
+        Context::set(RequestConf::REQUEST_AES_KEY, self::KEY);
+        foreach (['{}', '[]', ' {} '] as $body) {
+            $this->assertSame([], $this->decrypt($m, OpenSslCrypt::encrypt($body, self::KEY)), $body);
+        }
+        foreach (['null', 'garbage', '{"a":'] as $body) {
+            $this->assertRejected(fn () => $this->decrypt($m, OpenSslCrypt::encrypt($body, self::KEY)), 'Bad Request');
+        }
+        $this->assertRejected(fn () => $this->decrypt($m, '{}'), 'Bad Request');
+    }
+
     public function testHooksExpressProjectDifferences(): void
     {
         $this->setConfig('app.api_data_crypt', true);
