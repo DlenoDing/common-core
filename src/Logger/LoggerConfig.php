@@ -100,7 +100,8 @@ class LoggerConfig
                 'constructor' => [
                     'format' => "%datetime%||%channel%||%level_name%||%message%||%context%||%extra%\n",
                     'dateFormat' => null,
-                    'allowInlineLineBreaks' => true,
+                    // 每条日志只占一行。须为 false：true 会把 JSON 里转义的 \n、\r 还原成真换行，再被 LogFileHandler 删掉，原文无法还原。
+                    'allowInlineLineBreaks' => false,
                 ],
             ],
         ];

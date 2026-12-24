@@ -219,6 +219,7 @@ return [
 - HTTP/WS Controller 响应日志切面。
 - 按渠道输出 stdout、system、api、sql、business 日志。
 - `LogFileHandler` 写日志（建目录、打开、写入、轮转清理）全程不改动进程级错误处理器栈：Swoole 文件 hook 下写日志让出协程时，其他协程的 warning 仍交给 Hyperf 的 ErrorExceptionHandler，不会被 monolog 临时处理器吞掉；写入失败（含句柄被其他协程轮转关闭）时关闭重开，最多重试 3 次。
+- 每条日志固定写成一行，便于按行筛选：JSON 内容里的换行保留为转义字符 `\n`、`\r`，解码后即为原文；普通文本里的换行换成空格。
 - 错误输出可读取业务 `config/autoload/dingtalk.php` 的 `dingtalk.trace` 配置发送异常追踪通知。
 
 ### Model 与数据库
