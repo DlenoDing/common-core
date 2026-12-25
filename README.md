@@ -408,6 +408,11 @@ Hyperf\Contract\NormalizerInterface::class => new Hyperf\Serializer\SerializerFa
 
 - `DcsLock`: Redis 分布式锁，支持等待、自动续期、Lua 解锁。
 - `HttpClient`: 协程内走 Swoole Coroutine Client，非协程内走 curl。
+  - 传输参数 `client => 'curl'` 让该域名的 `get` / `post` / `put` / `delete` / `patch` / `coRequest` 改走协程 curl（默认 `co`）。用于域名解析出多个 IP、其中有的连不上的情况：Swoole 客户端只连一个 IP，curl 约 200 毫秒连不上就并行试下一个，请求只在连上的那一个上发一次。快速换 IP 在 libcurl 8.23.0 验证过，8.14.1 是逐个尝试、较慢。
+    - 只在发送前选一次，失败后不会换另一种方式再发。没有开启 `SWOOLE_HOOK_NATIVE_CURL` 时 curl 会阻塞进程，自动退回 Swoole 客户端并记 warning，此时强制 `max_retries=0`。对连接池方法（`*Pooled`、`postInternal`）不生效。
+    - curl 路径 `errCode≠0` 一律按结果未知处理：`statusCode=0` 不代表请求没有发出（`0/28` 可能是连接超时，也可能是应答超时），不能据此重发。Swoole 客户端连接失败是 `-1`。
+    - 只映射 `connect_timeout`、`ssl_ecdh_curve`、`ssl_cafile`、`ssl_cert_blob`、`ssl_key_blob`，且始终验证证书；配置了代理等其他参数的域名不要切换。连接超时包含 DNS、TCP 和 TLS，正数 `timeout` 是整个请求的总时长。应答没有长度或分块标记、对端又不正常关闭 TLS 时，curl 报错并丢弃正文，切换前先确认对端应答带其中之一。
+  - curl 路径默认固定 HTTP/1.1；`http_version => '2'` 可按域名或单次调用改用 HTTP/2（仅 HTTPS，对端不支持时用 1.1）。HTTP/2 下对端返回 `REFUSED_STREAM` / `HTTP_1_1_REQUIRED` 时 libcurl 会在内部自动重发请求，包括 POST，所以扣款、退款、转账等接口不能设为 2。
   - `postInternal` 使用进程内 Swoole HTTP 连接池；`getPooled/postPooled/putPooled` 为渠道申请、查询的显式接入，原 `get/post/put/delete/patch` 不变。池按 origin 和传输设置隔离，每次独占连接，不共享请求 Header、正文或 Cookie。
   - 无连接数上限、无抢连接队列；空闲连接不足立即创建。无探活池通过密集业务逐步建立保底，保底内轮换复用；流量间隔不足以在空闲有效期内维持保底时，优先复用健康连接；参考最近两次间隔，避免门限两侧抖动造成反复冷连。补足保底的新建失败后，后续独立业务在 2 秒内优先复用已有健康连接，当前失败请求不重发。旧 `max_connections/wait_timeout` 不再使用。`min_connections` 统计真实已连接的忙碌与空闲连接，不要求始终保留指定数量的空闲连接。默认内部 5、渠道 2。
   - `http_client.internal_pool` / `http_client.driver_pool` 可设置 `min_connections`、`connect_timeout`（默认 5 秒）、`max_idle_time`（默认 60 秒）、`heartbeat`（默认 20 秒）、`max_lifetime`（默认 600 秒，0 关闭）。连接自建立起在 `max_lifetime` 的最后 10% 区间内（随机错开，避免同批连接同时重建），完成当前请求即关闭、不再放回池中，空闲的到期连接由后台扫描关闭，后续业务或安全探活新建连接，使 DNS 缓存更新后的地址有机会生效（不强制清除 DNS 缓存）；进行中的请求不被打断，也不重发。借出时和后台每秒扫描都检查空闲期限；后台回收超出保底且超过空闲期限的连接；无安全健康路径时，保底连接也遵守空闲期限，由后续正常业务补建；健康探活不延长业务空闲期限。所有池内时间间隔／轮次使用单调时钟 hrtime，不受系统墙钟回拨影响；业务签名时间戳不变。配置在首次建立池时读取，变更须重启进程。

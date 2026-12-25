@@ -47,6 +47,8 @@ final class ElasticHttpPool
         $ssl = $uri['scheme'] === 'https';
         $port = $uri['port'] ?? ($ssl ? 443 : 80);
         $path = ($uri['path'] ?? '/') . (isset($uri['query']) ? '?' . $uri['query'] : '');
+        //client、http_version 对连接池不生效,不进池键,也不传给 Swoole 客户端
+        $options['transport'] = array_diff_key($options['transport'] ?? [], HttpClient::OWN_TRANSPORT_KEYS);
         $key = $kind . ':' . $uri['scheme'] . '://' . strtolower($uri['host']) . ':' . $port
             . ':' . hash('sha256', serialize($options['transport'] ?? []));
         if (!isset(self::$pools[$key])) {

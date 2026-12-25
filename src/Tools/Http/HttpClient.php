@@ -6,7 +6,7 @@ use Dleno\CommonCore\Tools\Logger;
 use Hyperf\Coroutine\Coroutine;
 
 /**
- * HTTP 客户端封装:协程内走 Swoole Coroutine Client,非协程内走 curl。
+ * HTTP 客户端封装:协程内走 Swoole Coroutine Client(传输参数 client=curl 的域名走协程 curl),非协程内走 curl。
  * 返回结构固定为 ['statusCode','headers','body','errCode','errMsg']。
  */
 class HttpClient
@@ -17,6 +17,9 @@ class HttpClient
 
     //连接阶段超时(秒)。协程客户端、curl、连接池一致;可经 http_client.transport 或调用参数 connect_timeout 覆盖。
     private const DEFAULT_CONNECT_TIMEOUT = 5;
+
+    //只由本类使用、不能传给 Swoole 客户端和连接池的传输参数
+    public const OWN_TRANSPORT_KEYS = ['client' => true, 'http_version' => true];
 
     private static $defaultHeader = [
         'Host'            => '',
@@ -32,7 +35,7 @@ class HttpClient
      * @param string|array|object|null|false $data query 参数;字符串 '0'/数字 0 会作为有效查询值保留
      * @param array $header
      * @param int $timeout 秒;-1 表示协程客户端不超时,curl 路径 <=0 表示不设超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function get(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -50,7 +53,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function post(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -173,7 +176,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function put(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -191,7 +194,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function patch(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -209,7 +212,7 @@ class HttpClient
      * @param string|array|object|null $data 请求体
      * @param array $header
      * @param int $timeout 秒
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function delete(string $url, $data, array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -231,7 +234,7 @@ class HttpClient
      * @param string $method HTTP 方法
      * @param array $header
      * @param int $timeout 秒；-1 表示不超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function coRequest(string $url, $data, $method = 'POST', array $header = [], $timeout = self::DEFAULT_TIMEOUT, array $options = [])
@@ -239,6 +242,14 @@ class HttpClient
         $parsed = parse_url($url);
         if (!is_array($parsed) || empty($parsed['host'])) {
             throw new \InvalidArgumentException("Invalid URL: {$url}");
+        }
+        //只在发送前选一次;选定后无论结果如何都不换另一种方式再发
+        if ((array_replace(self::transportFor($parsed['host']), $options)['client'] ?? 'co') === 'curl') {
+            if (self::coroutineCurlEnabled()) {
+                return self::curlRequest($url, $data, $method, $header, $timeout, true, $options);
+            }
+            Logger::stdoutLog()->warning("HttpClient client=curl ignored [{$parsed['host']}]: SWOOLE_HOOK_NATIVE_CURL is not enabled");
+            $options['max_retries'] = 0;
         }
         $ssl    = ($parsed['scheme'] ?? '') === 'https';
         $port   = $parsed['port'] ?? ($ssl ? 443 : 80);
@@ -248,7 +259,10 @@ class HttpClient
             $settings = ['timeout' => $timeout, 'connect_timeout' => self::DEFAULT_CONNECT_TIMEOUT];
             if ($ssl) $settings += ['ssl_verify_peer' => true, 'ssl_allow_self_signed' => false, 'ssl_host_name' => $parsed['host']];
             //优先级：调用参数 > http_client.transport.hosts[域名] > http_client.transport.default > 内置默认
-            $client->set(array_replace($settings, self::transportFor($parsed['host']), $options));
+            $client->set(array_diff_key(
+                array_replace($settings, self::transportFor($parsed['host']), $options),
+                self::OWN_TRANSPORT_KEYS
+            ));
             $client->setHeaders(
                 array_merge(
                     self::$defaultHeader,
@@ -309,7 +323,7 @@ class HttpClient
      * @param string $method
      * @param array $header
      * @param int $timeout 秒；<=0 表示不设超时
-     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob
+     * @param array $options 传输参数(Swoole 协程客户端 set() 的选项名,如 ssl_ecdh_curve、connect_timeout),优先于 http_client.transport 配置;curl 路径只映射 connect_timeout、ssl_ecdh_curve、ssl_cafile 及客户端证书内容 ssl_cert_blob、ssl_key_blob;另有 client(co/curl)、http_version(仅 curl,默认 1.1;2 可能自动重发,不能用于扣款、退款、转账)
      * @return array{statusCode:int,headers:array,body:string,errCode:int,errMsg:string}
      */
     public static function curlRequest(string $url, $data, $method = 'POST', array $header = [], $timeout = self::DEFAULT_TIMEOUT, bool $verify = true, array $options = [])
@@ -338,7 +352,8 @@ class HttpClient
             curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::DEFAULT_CONNECT_TIMEOUT);
             //从服务器接收缓冲完成前需要等待多长时间
             if ($timeout > 0) {
-                curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);//秒
+                //用毫秒:CURLOPT_TIMEOUT 只收整数秒,0.5 会被截成 0(不限时)
+                curl_setopt($ch, CURLOPT_TIMEOUT_MS, (int) ceil($timeout * 1000));
             }
 
             //----HTTPS----
@@ -353,6 +368,7 @@ class HttpClient
             if (isset($transport['connect_timeout']) && $transport['connect_timeout'] > 0) {
                 curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, (int) round($transport['connect_timeout'] * 1000));
             }
+            self::setHttpVersion($ch, $transport['http_version'] ?? '1.1', $parsedUrl['host']);
             if ($ssl && !empty($transport['ssl_ecdh_curve'])) {
                 curl_setopt($ch, CURLOPT_SSL_EC_CURVES, (string) $transport['ssl_ecdh_curve']);
             }
@@ -466,6 +482,30 @@ class HttpClient
     }
 
     /**
+     * 默认固定 HTTP/1.1:走 HTTP/2 时,对端返回 REFUSED_STREAM / HTTP_1_1_REQUIRED 会让 libcurl 在内部自动重发请求(含 POST),
+     * 调用方无从得知。http_version=2 只用于可重复的查询类接口。
+     */
+    private static function setHttpVersion(\CurlHandle|\Swoole\Curl\Handler $ch, mixed $version, string $host): void
+    {
+        $version = is_scalar($version) ? (string) $version : '';
+        if ($version !== '1.1' && $version !== '2') {
+            Logger::stdoutLog()->warning("HttpClient invalid http_version [{$host}], using 1.1");
+        }
+        //2TLS:仅 HTTPS 协商 HTTP/2,对端不支持时用 1.1
+        if (!curl_setopt($ch, CURLOPT_HTTP_VERSION, $version === '2' ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1)) {
+            throw new \RuntimeException('Failed to set HTTP version');
+        }
+    }
+
+    /** 协程 curl 是否可用;不可用时 curl 会阻塞整个进程 */
+    private static function coroutineCurlEnabled(): bool
+    {
+        return function_exists('curl_init')
+            && (SWOOLE_HOOK_ALL & SWOOLE_HOOK_NATIVE_CURL) !== 0
+            && (\Swoole\Runtime::getHookFlags() & SWOOLE_HOOK_NATIVE_CURL) !== 0;
+    }
+
+    /**
      * 构造 GET query 字符串。
      * 注意:不能用 truthy 判断,$data 为 0/'0' 时应保留;null/false/空串表示不追加 query。
      * @param string|array|object|null|false $data
@@ -473,7 +513,7 @@ class HttpClient
      */
     /**
      * 读取 http_client.transport 配置:['default' => [...], 'hosts' => ['域名' => [...]]]。
-     * 键为 Swoole 协程 HTTP 客户端 set() 的选项名(如 ssl_ecdh_curve、connect_timeout)。
+     * 键为 Swoole 协程 HTTP 客户端 set() 的选项名(如 ssl_ecdh_curve、connect_timeout),另有本类自己的 client、http_version。
      * 域名含点,不能用 config('http_client.transport.hosts.域名') 的点路径读取,这里整体取数组再按小写域名索引。
      * @return array{default: array, hosts: array<string, array>}
      */

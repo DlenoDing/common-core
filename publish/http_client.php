@@ -14,6 +14,10 @@ return [
         'hosts'   => [
             //例：OpenSSL 3.5 默认带抗量子密钥交换组，握手首包约 1.5 KB，个别对端会重置连接时限定为传统组
             //'example.com' => ['ssl_ecdh_curve' => 'X25519:P-256:P-384'],
+            //例：域名解析出多个 IP、其中有的连不上时，改用协程 curl，由 libcurl 自动换 IP（请求只发一次）
+            //'example.com' => ['client' => 'curl'],
+            //例：curl 默认用 HTTP/1.1；'http_version' => '2' 会让 libcurl 可能自动重发 POST，不能用于扣款、退款、转账等接口
+            //'query.example.com' => ['client' => 'curl', 'http_version' => '2'],
         ],
     ],
     //连接池（*Pooled / postInternal）：min_connections、connect_timeout、max_idle_time、heartbeat、max_lifetime、
