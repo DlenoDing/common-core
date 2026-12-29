@@ -11,6 +11,7 @@ declare(strict_types=1);
  */
 namespace Hyperf\Coroutine;
 
+use Dleno\CommonCore\Conf\GlobalContextConf;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Context\Context;
 use Hyperf\Contract\StdoutLoggerInterface;
@@ -80,7 +81,11 @@ class Coroutine
         $coroutine = Co::create(static function () use ($callable, $pid) {
             try {
                 if ($pid > 0) {
-                    Context::copy($pid, config('app.global_context', []));
+                    // Hyperf 对空列表会复制全部上下文，包括父协程的连接。
+                    $keys = config('app.global_context') ?? GlobalContextConf::$globalContext;
+                    if ($keys) {
+                        Context::copy($pid, $keys);
+                    }
                 }
                 $callable();
             } catch (Throwable $throwable) {

@@ -57,6 +57,40 @@ class QueueTimeoutRecoveryTest extends TestCase
         $this->runConsumer($driver, false);
     }
 
+    public function testLastRoundOnlyRetriesFailedChannels(): void
+    {
+        $driver = \Mockery::mock(DriverInterface::class);
+        $calls = [];
+        $driver->shouldReceive('reload')->andReturnUsing(static function ($channel) use (&$calls) {
+            $calls[] = $channel;
+            if (count($calls) === 3) {
+                throw new \RuntimeException('timeout channel unavailable');
+            }
+            return 0;
+        });
+        $driver->shouldReceive('consume')->once()->andReturnUsing(static function () {
+            \Swoole\Coroutine::sleep(4.3);
+        });
+        $consumer = new class($driver) extends BaseQueueConsumer {
+            public function __construct(DriverInterface $driver)
+            {
+                $this->driver = $driver;
+                $this->config = ['handle_timeout' => 0];
+                $this->reloadCount = 2;
+                $this->reloadChannel = ['timeout', 'failed'];
+            }
+        };
+        $running = ProcessManager::isRunning();
+        ProcessManager::setRunning(true);
+        try {
+            $consumer->handle();
+            self::assertSame(['timeout', 'failed', 'timeout', 'failed', 'timeout'], $calls);
+        } finally {
+            ProcessManager::setRunning($running);
+            \Mockery::close();
+        }
+    }
+
     public function testEnabledRecoveryReloadsOnlyTimeoutAndClearsItsTimer(): void
     {
         $driver = \Mockery::mock(DriverInterface::class);

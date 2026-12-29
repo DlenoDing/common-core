@@ -26,6 +26,8 @@ class BaseQueueConsumer extends AbstractProcess
 
     protected int $reloadCount = 3;
 
+    private int|false $reloadTimer = false;
+
     /**
      * 运行期间是否周期恢复 timeout 通道（默认关闭）。
      * 启动恢复只在启动后跑 $reloadCount 轮；开启后每隔 (handle_timeout + 2) 秒再把 timeout 通道里的任务放回等待队列，
@@ -91,6 +93,10 @@ class BaseQueueConsumer extends AbstractProcess
         try {
             $this->driver->consume();
         } finally {
+            if ($this->reloadTimer !== false) {
+                \Swoole\Timer::clear($this->reloadTimer);
+                $this->reloadTimer = false;
+            }
             if ($timer !== false) {
                 \Swoole\Timer::clear($timer);
             }
@@ -99,27 +105,42 @@ class BaseQueueConsumer extends AbstractProcess
 
     protected function reloadChannels($i = null)
     {
-        //进程进入停止流程(ProcessManager::setRunning(false))后不再 reload/重排 Timer——
-        //与 Driver::consume 的 while(isRunning()) 一致,避免在退出中的进程上空跑 reload 并续命 Timer。
+        $this->reloadRound($this->reloadChannel, $i ?? $this->reloadCount, $i === null);
+    }
+
+    private function reloadRound(array $channels, int $remaining, bool $first = false): void
+    {
         if (!ProcessManager::isRunning()) {
             return;
         }
-        $i = is_null($i) ? $this->reloadCount : $i;
-
-        $handleTimeout = (intval($this->config['handle_timeout'] ?? 60) + 2) * 1000;
-        foreach ($this->reloadChannel as $channel) {
-            $this->driver->reload($channel);
+        $failed = [];
+        foreach ($channels as $channel) {
+            try {
+                $this->driver->reload($channel);
+            } catch (\Throwable $error) {
+                if ($first) {
+                    // 尚未开始消费，启动失败仍由框架重启。
+                    throw $error;
+                }
+                $failed[] = $channel;
+                Logger::stdoutLog()->warning(
+                    sprintf('Queue recovery failed [%s/%s]: %s', $this->queue, $channel, $error->getMessage())
+                );
+            }
         }
-        $i--;
-        if ($i <= 0) {
+        // 原定轮次用完后，只补本轮失败的通道，避免重复恢复已成功的 failed 队列。
+        if (--$remaining <= 0) {
+            $channels = $failed;
+            $remaining = 1;
+        }
+        if (!$channels || !ProcessManager::isRunning()) {
             return;
         }
-        \Swoole\Timer::after(
-            $handleTimeout,
-            function () use ($i) {
-                $this->reloadChannels($i);
-            }
-        );
+        $interval = (intval($this->config['handle_timeout'] ?? 60) + 2) * 1000;
+        $this->reloadTimer = \Swoole\Timer::after($interval, function () use ($channels, $remaining) {
+            $this->reloadTimer = false;
+            $this->reloadRound($channels, $remaining);
+        });
     }
 
     /**

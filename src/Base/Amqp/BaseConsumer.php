@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Dleno\CommonCore\Base\Amqp;
 
+use Dleno\CommonCore\Exception\RpcRetryUnconfirmed;
+use Dleno\CommonCore\Tools\Logger;
 use Hyperf\Amqp\Builder\ExchangeBuilder;
 use Hyperf\Amqp\Builder\QueueBuilder;
 use Hyperf\Amqp\Message\ConsumerMessage;
 use Hyperf\Amqp\Message\Type;
+use Hyperf\Amqp\Result;
 use Hyperf\Process\ProcessManager;
+use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
 
 /**
@@ -79,6 +83,22 @@ class BaseConsumer extends ConsumerMessage
      * @var bool
      */
     protected $delayExchange = false;
+
+    public function consumeMessage($data, AMQPMessage $message): Result
+    {
+        try {
+            return parent::consumeMessage($data, $message);
+        } catch (RpcRetryUnconfirmed $error) {
+            if (!$this->isRequeue()) {
+                throw $error;
+            }
+            Logger::stdoutLog()->warning('RPC retry unconfirmed, requeuing original message [{queue}]: {reason}', [
+                'queue' => $this->getQueue(),
+                'reason' => $error->getThrowData()['reason'] ?? 'unknown',
+            ]);
+            return Result::REQUEUE;
+        }
+    }
 
     /**
      * 检查是否可以消费

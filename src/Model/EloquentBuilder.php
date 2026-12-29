@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 namespace Dleno\CommonCore\Model;
 
+use Closure;
 use Dleno\CommonCore\Conf\RpcContextConf;
 use Hyperf\Collection\Arr;
 use Hyperf\Contract\LengthAwarePaginatorInterface;
 use Hyperf\Database\Model\Builder;
+use Hyperf\Database\Model\SoftDeletingScope;
+use Hyperf\Database\Query\Builder as QueryBuilder;
 use Hyperf\Database\Query\Expression;
 use Hyperf\Database\Query\Grammars\Grammar;
+use Hyperf\Database\Query\Grammars\MySqlGrammar;
 use Hyperf\DbConnection\Db;
 use Hyperf\Paginator\Paginator;
 use Hyperf\Stringable\Str;
@@ -27,6 +31,14 @@ use function Hyperf\Collection\collect;
  */
 class EloquentBuilder extends Builder
 {
+    // 按顶层逗号拆分选列和分组项，跳过引号内容和嵌套括号。
+    private const LIST_SEPARATOR = <<<'REGEX'
+        ~(
+            '(?:[^'\\]++|\\.|'')*' | "(?:[^"\\]++|\\.|"")*" | `(?:[^`]++|``)*`
+            | \( (?: [^'"`()]++ | (?1) )* \)
+        ) (*SKIP)(*F) | \s*,\s*~x
+        REGEX;
+
     /**
      * 复刻原 fork：把 model 类型标成 BaseModel,使 pager/mypaginate 里 `$this->model->getPerPage()` 等
      * 模型专有方法 IDE 可见、类型正确(运行期不变,仅 docblock)。
@@ -34,12 +46,18 @@ class EloquentBuilder extends Builder
      */
     protected $model;
 
-    /**
-     * 复刻原 fork __call：insert / insertGetId 临时关闭表别名(插入不走别名),执行后恢复;
-     * 其余转发框架原 __call(parent::__call ≡ 原 __execCall,已逐字核对一致)。
-     */
+    private ?Closure $softDelete = null;
+
     public function __call(string $method, array $parameters): mixed
     {
+        // Hyperf 默认把批量增减直接转给底层查询。应用全局作用域，保留宏、同名 scope 和链式返回值。
+        if ($this->scopes && in_array(strtolower($method), ['incrementeach', 'decrementeach'], true)
+            && !$this->hasMacro($method) && !static::hasGlobalMacro($method)
+            && !method_exists($this->model, 'scope' . ucfirst($method))) {
+            $this->toBase()->{$method}(...$parameters);
+            return $this;
+        }
+
         $insertMethods = [
             'insert',
             'insertGetId',
@@ -69,18 +87,89 @@ class EloquentBuilder extends Builder
         return $this;
     }
 
-    /**
-     * 复刻原 fork delete：DELETE 使用无别名表(getTable('')),避免带别名 DELETE 在 MySQL 报错;
-     * 其余转发框架原 delete(onDelete 判定 + toBase()->delete())。
-     */
+    public function withGlobalScope($identifier, $scope)
+    {
+        parent::withGlobalScope($identifier, $scope);
+        // withTrashed() 会移除作用域，但保留软删回调。应用另设的 onDelete 仍接收物理表。
+        if ($scope instanceof SoftDeletingScope) {
+            $this->softDelete = $this->onDelete;
+        }
+        return $this;
+    }
+
     public function delete()
     {
-        $table = $this->getModel()
-                      ->getTable('');
-        if (!empty($table)) {
-            $this->from($table);
+        $table = $this->model->getTable('');
+        if (!isset($this->onDelete)) {
+            return $this->deleteRows($this->toBase(), $table);
         }
-        return parent::delete();
+        if (!$table || $this->query->from === $table) {
+            return parent::delete();
+        }
+
+        $builder = clone $this;
+        if ($this->onDelete !== $this->softDelete || !$this->usesDeleteAlias($builder->query, $table, true)) {
+            $builder->query->from($table);
+        }
+        return ($this->onDelete)($builder);
+    }
+
+    public function forceDelete()
+    {
+        return $this->deleteRows($this->query);
+    }
+
+    private function usesDeleteAlias(QueryBuilder $query, string $table, bool $soft = false): bool
+    {
+        $grammar = $query->getGrammar();
+        if (!$grammar instanceof MySqlGrammar || !is_string($query->from)) {
+            return false;
+        }
+        [$name, $alias] = preg_split('/\s+as\s+/i', $query->from, 2) + [1 => null];
+        if ($name !== $table || !$alias || $alias === $table) {
+            return false;
+        }
+        if ($soft && array_any($this->scopes, static fn ($scope) => $scope instanceof SoftDeletingScope)) {
+            return true; // 软删作用域稍后会追加带别名的 deleted_time 条件。
+        }
+
+        // 旧调用即使声明了别名，也可能只用裸列或原表名。只检查带占位符的 SQL，不改写条件。
+        $sql = $query->toSql();
+        $prefix = $grammar->getTablePrefix();
+        $uses = static fn ($name) => preg_match('/(?<![\w`.@])`?' . preg_quote($prefix . $name, '/') . '`?\s*\./i', $sql);
+        // 自联表可能同时引用两个名字。若子查询也声明了同名别名，优先兼容外层原表名。
+        return $uses($alias) && (!$uses($table) || substr_count($sql, ' as ' . $grammar->wrapTable($alias)) === 1);
+    }
+
+    /** 对已经定位到物理表的查询执行硬删。只有普通 delete() 需要还原模型表。 */
+    protected function deleteRows(QueryBuilder $query, ?string $modelTable = null): int
+    {
+        ModelQuery::guardWrite($query);
+        if ($modelTable && $query->from !== $modelTable && !$this->usesDeleteAlias($query, $modelTable)) {
+            $query = (clone $query)->from($modelTable);
+        }
+        $grouped = $query->groups || $query->havings;
+        $aliased = is_string($query->from) && stripos($query->from, ' as ') !== false;
+        if ((!$aliased && !isset($query->joins) && !$grouped) || !$query->getGrammar() instanceof MySqlGrammar) {
+            return $query->delete();
+        }
+
+        $query = clone $query;
+        if (!$grouped && $query->limit === null) {
+            // MySQL 5.7 单表别名也需要 DELETE e FROM table AS e。多表语法不支持 ORDER BY。
+            $query->joins ??= [];
+            return $query->reorder()->delete();
+        }
+
+        // Hyperf 联表 DELETE 会丢失 LIMIT，硬删也不保留分组。用原查询锁定主键，在同一条 SQL 内只删主表。
+        $from = preg_split('/\s+as\s+/i', (string) $query->from, 2);
+        $alias = $from[1] ?? $from[0];
+        $key = $alias . '.' . $this->model->getKeyName();
+        $picked = $alias . '_delete';
+        $query->addSelect("$key as __delete_key")->lockForUpdate();
+        return $query->newQuery()->from($query->from)
+            ->joinSub($query, $picked, $key, '=', "$picked.__delete_key")
+            ->delete();
     }
 
     /**
@@ -119,51 +208,155 @@ class EloquentBuilder extends Builder
      */
     public function groupCount()
     {
-        $builder = clone $this;
+        return $this->countGroups($this->toBase());
+    }
 
-        $queryBuilder = $builder->toBase();
-        $groups       = $queryBuilder->groups;
-        array_walk(
-            $groups,
-            function (&$val) {
-                if ($val instanceof Expression) {
-                    $val = $val->getValue();
-                }
-            }
+    private function countGroups(QueryBuilder $builder, array $columns = ['*']): int
+    {
+        $query = clone $builder;
+        $query->columns ??= $columns;
+        if (!$query->groups || $query->unions) {
+            return $query->getCountForPagination();
+        }
+
+        $grammar = $query->getGrammar();
+        $groups = preg_split(self::LIST_SEPARATOR, trim($grammar->columnize($query->groups)));
+        $fields = preg_split(self::LIST_SEPARATOR, trim($grammar->columnize($query->columns)));
+        $fields[0] = preg_replace('/^distinct(?:row)?\b\s*/i', '', $fields[0], 1, $distinct);
+        $names = str_replace('`', '', $fields);
+        $stars = preg_grep('/^(?:[\w@-]+\.)?\*$/u', $names);
+        $keys = str_replace('`', '', $groups);
+        $qualified = array_all($keys, static fn ($key) => preg_match('/^[\w@-]+\.\w+$/uD', $key));
+
+        // 只有选列覆盖全部分组键时，去重才不会合并不同的组。
+        $wildcard = in_array('*', $stars, true);
+        $all = $wildcard || count(array_unique($stars)) > count($query->joins ?? []);
+        $covered = $qualified && array_all($keys, static fn ($key) =>
+            in_array($key, $names, true) || in_array(Str::before($key, '.') . '.*', $stars, true)
         );
-        $select     = $queryBuilder->columns;
-        $primaryKey = $builder->getModel()
-                              ->getKeyName();
-        $alias      = $builder->getModel()
-                              ->getAlias();
-        $countField = [$alias ? $alias . '.' . $primaryKey : $primaryKey];
+        $query->distinct = ($query->distinct || $distinct) && !$all && !$covered;
 
-        if (!empty($select)) {
-            foreach ($groups as $grp) {
-                foreach ($select as $slt) {
-                    if (strpos(
-                            strtolower($slt instanceof Expression ? $slt->getValue() : $slt),
-                            ' as ' . strtolower($grp)
-                        ) !== false) {
-                        $countField[] = $slt;
-                    }
+        // 联表裸列由 MySQL 按原选列消歧，不推断归属。分组独立于选列时才简化为常量。
+        $positional = array_any($groups, static fn ($key) => ctype_digit($key));
+        $singleTable = !$query->joins && !$positional && !array_diff($groups, $fields);
+        if (!$query->distinct && !$query->havings && ($qualified || $singleTable)) {
+            $query->select(new Expression('1'))->setBindings([], 'select');
+            return $query->getCountForPagination();
+        }
+
+        if (count($fields) > 1 || $wildcard) {
+            // 按位置分组必须保留列顺序。原生筛选依赖别名时保留别名，避免改写原生 SQL。
+            $rawHaving = array_any($query->havings ?? [], static fn ($item) => !is_string($item['column'] ?? null));
+            $dropStars = $stars && !$positional && !$query->distinct
+                && ($wildcard || count($stars) > 1 || ($rawHaving && ($qualified || !$query->joins)));
+            $fields = $this->uniqueCountColumns($query, $fields, $stars, $groups, $dropStars);
+        }
+        $query->select(new Expression(implode(', ', $fields)));
+        return $query->getCountForPagination();
+    }
+
+    // 派生表不允许同名列。只在统计副本上改名，并同步引用该列的 HAVING。
+    private function uniqueCountColumns(
+        QueryBuilder $query,
+        array $fields,
+        array $stars,
+        array $groups,
+        bool $dropStars
+    ): array
+    {
+        $seen = $aliases = [];
+        $grammar = $query->getGrammar();
+        $having = array_column($query->havings ?? [], 'column');
+        $filters = array_map('strtolower', array_filter($having, 'is_string'));
+        // 保留表.* 时，单列比较也能跟随显式别名改名。其余原生条件原样保留。
+        $simple = [];
+        $references = $groups;
+        foreach ($query->havings ?? [] as $i => $item) {
+            if (is_string($item['column'] ?? null)) {
+                continue;
+            }
+            $sql = (string) ($item['sql'] ?? $item['column']);
+            $pattern = isset($item['sql'])
+                ? '/^\s*(`\w+`|[a-z_]\w*)(\s*(?:<>|!=|<=|>=|=|<|>)\s*\?)\s*$/iuD'
+                : '/^\s*(`\w+`|[a-z_]\w*)\s*$/iuD';
+            if ($stars && !$dropStars && preg_match($pattern, $sql, $match)) {
+                $name = strtolower(trim($match[1], '`'));
+                $filters[] = $name;
+                $simple[$i] = [$name, $match[2] ?? ''];
+            } else {
+                $references[] = $sql;
+            }
+        }
+        $references = strtolower(str_replace('`', '', implode(' ', $references)));
+        $referenced = static fn ($name) => preg_match('/(?<![\w.])' . preg_quote($name, '/') . '(?!\w)/u', $references);
+        $groupNames = array_map(static fn ($key) => strtolower(trim(Str::afterLast($key, '.'), '`')), $groups);
+        foreach ($fields as $i => $field) {
+            if (!preg_match('/\s+(as\s+)?(`[^`]+`|\w+)$/iu', $field, $alias)) {
+                continue;
+            }
+            $name = strtolower(trim($alias[2], '`'));
+            // 表.* 可能与显式 AS 重名。分组列与别名同名时，HAVING 优先解析分组列。
+            if ($stars && !$dropStars && $alias[1] !== '' && !$referenced($name)) {
+                $fields[$i] = substr($field, 0, -strlen($alias[2])) . '__count_' . $i;
+                if (!in_array($name, $groupNames, true)) {
+                    $aliases[$name] = '__count_' . $i;
+                }
+            } else {
+                $seen[$name] = true;
+            }
+        }
+        foreach ($simple as $i => [$name, $comparison]) {
+            if (isset($aliases[$name])) {
+                $query->havings[$i][$comparison === '' ? 'column' : 'sql'] = $aliases[$name] . $comparison;
+            }
+        }
+        if ($dropStars) {
+            $fields = array_diff_key($fields, $stars);
+            $stars = [];
+            // 只补回结构化 HAVING 引用的普通列，聚合别名已在选列中。
+            foreach ($grammar->wrapArray(array_filter($having, 'is_string')) as $column) {
+                if (preg_match('/^(?:`[^`]+`\.)?`[^`]+`$/u', (string) $column)
+                    && !isset($seen[strtolower(trim($column, '`'))]) && !in_array($column, $fields, true)) {
+                    $fields[] = $column;
                 }
             }
         }
 
-        //用占位 SQL + 绑定值(原样安全传入),杜绝把绑定值内插回 SQL 裸执行导致的注入
-        $builder  = $builder->select($countField);
-        $sql      = $builder->toSql();        // 带 ? 占位
-        $bindings = $builder->getBindings();  // 对应绑定值
-
-        $count = Db::connection(
-            $this->getModel()
-                 ->getConnectionName()
-        )
-                   ->select('select count(*) as aggregate from(' . $sql . ') t where 1', $bindings);
-        $count = $count[0]['aggregate'] ?? 0;
-
-        return $count;
+        // MySQL 对派生列改名可能改变 HAVING 解析。优先保留 joinSub 的原列名，按原下标写回。
+        $preferred = [];
+        foreach ($query->joins ?? [] as $join) {
+            if ($join->table instanceof Expression && $query->havings && !($query->from instanceof Expression)) {
+                $table = trim(Str::afterLast((string) $join->table, ' '), '`');
+                $preferred += array_filter($fields, static fn ($field) => trim(Str::before($field, '.'), '`') === $table);
+            }
+        }
+        foreach ($preferred + $fields as $i => $field) {
+            if (!preg_match('/^(?:(\w+|`[^`]+`)\.)?(\w+|`[^`]+`)$/u', $field, $match)) {
+                continue;
+            }
+            $name = strtolower(trim($match[2], '`'));
+            $covered = in_array(trim($match[1], '`') . '.*', $stars, true) || in_array('*', $stars, true);
+            $needed = $referenced($name) || in_array($name, $filters, true);
+            if (isset($seen[$name]) || $covered || ($stars && !$needed)) {
+                $alias = '__count_' . $i;
+                $fields[$i] .= ' as ' . $alias;
+                if ($match[1] !== '') {
+                    $aliases[strtolower(str_replace('`', '', $field))] = $alias;
+                }
+            }
+            $seen[$name] = true;
+        }
+        // 只同步计数副本中结构化 HAVING 的列名。MySQL 5.7 的派生列也需要此处理。
+        foreach ($query->havings ?? [] as $i => $having) {
+            if (!is_string($having['column'] ?? null)) {
+                continue;
+            }
+            $column = strtolower(str_replace('`', '', (string) $grammar->wrap($having['column'])));
+            if (isset($aliases[$column])) {
+                $query->havings[$i]['column'] = $aliases[$column];
+            }
+        }
+        return $fields ?: ['1'];
     }
 
     /**
@@ -185,7 +378,7 @@ class EloquentBuilder extends Builder
         $perPage = $perPage ?: $this->model->getPerPage();
         $builder = $this->toBase();
         //解决group时的count效率问题
-        $total   = isset($builder->groups) ? $this->groupCount() : $builder->getCountForPagination();
+        $total   = isset($builder->groups) ? $this->countGroups($builder, $columns) : $builder->getCountForPagination();
         $results = $total
             ? $this->forPage($page, $perPage)
                    ->get($columns)

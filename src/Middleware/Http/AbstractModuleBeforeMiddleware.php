@@ -252,10 +252,7 @@ abstract class AbstractModuleBeforeMiddleware implements MiddlewareInterface
         $time = get_header_val('Client-Timestamp', 0);
         $time = strlen($time) > 10 ? substr($time, 0, 10) : $time;
         if ($time < $now - $expire || $time > $now + $expire) {
-            Logger::systemLog('SIGN')
-                  ->debug(
-                      sprintf('Message::%s', "鉴权时间戳无效：[{$now}|{$time}]")
-                  );
+            Logger::systemLog('SIGN')->debug('Message::鉴权时间戳无效');
             throw new HttpException('Error Sign', RcodeConf::ERROR_SIGN);
         }
 
@@ -287,16 +284,7 @@ abstract class AbstractModuleBeforeMiddleware implements MiddlewareInterface
         //hash_equals:定长时间比较，两串「长度相同且逐字节完全一致」才返回 true(语义等价于完全相等)，
         //同时规避按首个不同字节短路带来的计时侧信道；两参数须为字符串，故对 header 值显式转 string。
         if (!hash_equals($sign, (string) get_header_val('Client-Sign', ''))) {
-            //安全:绝不记录 $str(含 signKey/Client-Token/原始 body)。仅留不可逆的 expected/provided 签名(md5)
-            //与 body 摘要供排查;signKey 永不入日志。
-            Logger::systemLog('SIGN')
-                  ->debug(
-                      sprintf(
-                          'Message::%s',
-                          "签名无效：[expected={$sign}|provided=" . get_header_val('Client-Sign', '')
-                          . "|bodyMd5=" . md5($postRawBody) . "]"
-                      )
-                  );
+            Logger::systemLog('SIGN')->debug('Message::签名无效');
             throw new HttpException('Error Sign', RcodeConf::ERROR_SIGN);
         }
 

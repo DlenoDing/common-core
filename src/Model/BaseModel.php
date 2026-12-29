@@ -13,6 +13,9 @@ declare(strict_types=1);
 namespace Dleno\CommonCore\Model;
 
 use Dleno\CommonCore\Tools\Logger;
+use Hyperf\Coroutine\Locker;
+use Hyperf\Database\ConnectionInterface;
+use Hyperf\Database\Exception\QueryException;
 use Hyperf\Database\Model\Builder;
 use Hyperf\DbConnection\Db;
 use Hyperf\DbConnection\Model\Model;
@@ -32,6 +35,11 @@ use function Hyperf\Support\class_basename;
  */
 class BaseModel extends Model
 {
+    protected function newBaseQueryBuilder()
+    {
+        return new ModelQuery($this->getConnection());
+    }
+
     /**
      * 用项目自定义查询构造器(替代原 class_map 整类 fork)。
      * 注:Hyperf 的模型构造器工厂钩子是 newModelBuilder()(非 Laravel 的 newEloquentBuilder),
@@ -41,35 +49,34 @@ class BaseModel extends Model
      */
     public function newModelBuilder($query)
     {
+        if ($this->splitMode == self::SPLIT_MODE_NUM_AUTO) {
+            return new NumericBuilder($query->useWritePdo(), $this->numericShards($query->getConnection()));
+        }
+        if ($this->splitIdFound !== null) {
+            $query->useWritePdo();
+            if (!$this->splitIdFound) {
+                // 保留原条件供外层 EXISTS 重编译。只为本次查询包住后续 OR。
+                $query->whereRaw('0 = 1');
+                $query->grammar = (new MissingShardGrammar())->setTablePrefix($query->getGrammar()->getTablePrefix());
+            }
+        }
         return new EloquentBuilder($query);
     }
 
-    //分表模式：0不分表1按年2按月3按日4按周5固定数量  [分表]
+    //分表模式：0不分表1按年2按月3按日4按周5手动数量6自动数量  [分表]
     const SPLIT_MODE_NO    = 0;
     const SPLIT_MODE_YEAR  = 1;
     const SPLIT_MODE_MONTH = 2;
     const SPLIT_MODE_DAY   = 3;
     const SPLIT_MODE_WEEK  = 4;
     const SPLIT_MODE_NUM   = 5;
+    const SPLIT_MODE_NUM_AUTO = 6;
 
-    /*
-     一:数量分表（需要主表控制ID）
-        1.主表生成ID
-        2.查询（单条）：根据ID计算表名
-        3.查询（列表）：查主表自增值，计算出当前最新表 static本地缓存
-        4.添加：插主表获取ID，删主表；插ID对应表（底层不好修改）
-        5.表是否存在
-            是-》直接插入
-            否-》1.加锁；2.建表（新表自增值为主表值）更新static本地缓存
-     二:日期分表（建表时关系表记录初始自增和表名）
-        1.ID生成不用管
-        2.查询（单条）：根据ID找关系表，再查询（涉及到where In的就不好查了）
-        3.查询（列表）：根据当前时间计算 static本地缓存
-        4.添加：直接插入
-        5.表是否存在
-            是-》直接插入
-            否-》1.加锁；2.建表（新表自增值为上一个表值）更新static本地缓存
-     */
+    // 日期分表切换时给旧表的在途写入留出空间，不改写存量数据或接管 INSERT。
+    protected int $splitIdReserve = 10000;
+
+    // null 未按 ID 路由，false 无匹配或跨表重号。后者不能把更新落到猜测的表上。
+    private ?bool $splitIdFound = null;
 
     //软删除时间字段
     const DELETED_AT = 'deleted_time';
@@ -106,7 +113,7 @@ class BaseModel extends Model
     protected $splitMode = self::SPLIT_MODE_NO;
 
     /**
-     * SPLIT_MODE_NUM时的单表最大记录数(设置后不能再修改)[分表]
+     * 数量分表的单表 ID 区间大小(设置后不能再修改)[分表]
      * @var string
      */
     protected $splitMaxNum = 3000000;
@@ -146,189 +153,155 @@ class BaseModel extends Model
         if (empty($this->baseTable)) {
             $this->baseTable = $this->table ?? Str::snake(Str::pluralStudly(class_basename($this)));
         }
-        if ($this->splitMode != self::SPLIT_MODE_NO) {
-            if ($primaryId === null) {
-                //无显式主键:沿用原行为——属性里带主键值则按其路由(各模式一致,如 new static(['id'=>x]))
-                $primaryId = $attributes[$this->primaryKey] ?? null;
-            } elseif ($this->splitMode != self::SPLIT_MODE_NUM) {
-                //有显式主键(来自 query() 按主键查询):**仅 NUM 模式**在构造期直达目标分表(纯算术、无 DB),
-                //省掉空属性构造先按当前 num 初始化(splitGetCurrTableByNum 会查 information_schema)的多余开销。
-                //**时间分表不在构造期按主键路由**:其按主键定位要查 information_schema(splitGetTableByPrimaryIdModeTime),
-                //放构造期会与构造后的 splitSetTableByPrimaryId 重复查询,且该方法返回带前缀的物理表名、喂进 splitCheckInitTable
-                //会前缀歧义/误建表;故时间模式构造期仍按当前时间(date(),无 DB)初始化,主键路由交给 splitSetTableByPrimaryId。
-                $primaryId = null;
+        if ($this->splitMode == self::SPLIT_MODE_NUM_AUTO) {
+            // 未指定分表时先保留逻辑表名，执行查询或插入时再路由。
+            $this->setTable($this->baseTable);
+            if ($tableName !== null && $tableName !== '') {
+                $this->setTable($this->numericShards()->named((string) $tableName));
+            } elseif ($primaryId !== null) {
+                $this->splitSetTableByPrimaryId($primaryId);
             }
-            $this->splitInitTable($tableName, $primaryId);
+        } elseif ($this->splitMode != self::SPLIT_MODE_NO) {
+            $lookup = $primaryId !== null;
+            $primaryId ??= $attributes[$this->primaryKey] ?? null;
+            $explicit = $tableName !== null && $tableName !== '';
+            if ($explicit) {
+                $this->setTable($this->baseTable . '@' . $tableName);
+            } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
+                // 只取连接信息时无需查表。没有指定主键时，首次使用表名再选表。
+                if ($primaryId) {
+                    $this->setTable($this->splitGetTableByPrimaryIdModeNum($primaryId));
+                } else {
+                    $this->table = null;
+                }
+            } else {
+                $this->setTable($this->splitGetCurrTableByTime());
+                if ($lookup || $primaryId) {
+                    $this->setTimeTableByPrimaryId($primaryId, $lookup);
+                }
+            }
+            if ($this->table !== null) {
+                $this->splitCheckInitTable($this->getTable(''), !$explicit && !$primaryId && $this->splitIdFound === null);
+            }
         }
         parent::__construct($attributes);
     }
 
-    private function splitInitTable($tableName = null, $primaryId = null)
-    {
-        if (is_null($tableName) || $tableName === '') {
-            $isCurrTable = true;
-            $tableName = $this->splitGetCurrTableName($primaryId);
-        } else {
-            $isCurrTable = false;
-            $tableName = $this->baseTable . '@' . $tableName;
-        }
-        $this->setTable($tableName);
-        $this->splitCheckInitTable($tableName, $isCurrTable, $primaryId);
-    }
-
-    private function splitGetCurrTableName($primaryId = null)
-    {
-        if (!empty($primaryId)) {
-            if (in_array(
-                $this->splitMode,
-                [
-                    self::SPLIT_MODE_YEAR,
-                    self::SPLIT_MODE_MONTH,
-                    self::SPLIT_MODE_DAY,
-                    self::SPLIT_MODE_WEEK,
-                ]
-            )) {
-                $tableName = $this->splitGetTableByPrimaryIdModeTime($primaryId);
-                if (empty($tableName)) {
-                    $tableName = $this->splitGetCurrTableByTime();
-                }
-            } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
-                $tableName = $this->splitGetTableByPrimaryIdModeNum($primaryId);
-            } else {
-                $tableName = $this->baseTable;
-            }
-        } else {
-            if (in_array(
-                $this->splitMode,
-                [
-                    self::SPLIT_MODE_YEAR,
-                    self::SPLIT_MODE_MONTH,
-                    self::SPLIT_MODE_DAY,
-                    self::SPLIT_MODE_WEEK,
-                ]
-            )) {
-                $tableName = $this->splitGetCurrTableByTime();
-            } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
-                $tableName = $this->splitGetCurrTableByNum();
-            } else {
-                $tableName = $this->baseTable;
-            }
-        }
-
-        return $tableName;
-    }
-
-    private function splitCheckInitTable($tableName, $isCurrTable, $primaryId = null)
+    private function splitCheckInitTable(string $tableName, bool $current): void
     {
         $connectionName = $this->getConnectionName();
-        if ((static::$hasTable[$connectionName][$tableName] ?? false)) {
-            if ($isCurrTable && empty($primaryId)) {
-                self::$currTable[$connectionName][$this->baseTable] = $tableName;
+        if (!preg_match('/^[A-Za-z0-9_@\-]+$/D', $tableName)) {
+            Logger::systemLog('DB-SPLIT-ERROR')->error('Invalid split table name: ' . $tableName);
+            return;
+        }
+        // 同一进程同一基表只由一个协程检查/创建。等待者醒来后复查自己的后缀。
+        $key = 'split:' . $connectionName . ':' . $this->baseTable;
+        while (empty(static::$hasTable[$connectionName][$tableName])) {
+            // 先获取业务连接，避免持有进程锁时等待已由其他事务占用的连接池。
+            $db = $this->getConnection();
+            if (!Locker::lock($key)) {
+                continue;
             }
-            return true;
-        }
-        //分表名只允许安全字符，防止 DDL 标识符注入（标识符无法用绑定参数，只能白名单校验，
-        //尤其 withTable() 可能传入外部入参）
-        if (!preg_match('/^[A-Za-z0-9_@\-]+$/', (string) $tableName)) {
-            Logger::systemLog('DB-SPLIT-ERROR')
-                  ->error('Invalid split table name: ' . $tableName);
-            return false;
-        }
-        if (!$this->hasTable($tableName)) {
             try {
-                $autoIncrement = 1;
-                if (in_array(
-                    $this->splitMode,
-                    [
-                        self::SPLIT_MODE_YEAR,
-                        self::SPLIT_MODE_MONTH,
-                        self::SPLIT_MODE_DAY,
-                        self::SPLIT_MODE_WEEK,
-                    ]
-                )) {
-                    $prevTable     = $this->splitGetPrevTableData();
-                    $autoIncrement = (int) ($prevTable['AUTO_INCREMENT'] ?? 1);
-                } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
-                    $num = explode('@', $tableName);
-                    $num = intval($num[1] ?? 0);
-
-                    //表序号从 1 开始(1 基):@N 承载 id 区间 [(N-1)*splitMaxNum+1, N*splitMaxNum],
-                    //故自增基值 = (N-1)*splitMaxNum+1,与落表/反查的 ceil(id/splitMaxNum) 一致
-                    //(@00001 装 1..M、@00002 装 M+1..2M …)。原 `splitMaxNum*$num+1` 是 0 基、与 ceil 路由差一个分片宽,
-                    //会让子表自增生成的 id 被反查到下一分片、按 id 查不到。max(0,…) 兜底 @00000 等非法/低位表号,避免负自增基值。
-                    $autoIncrement = max(0, $num - 1) * $this->splitMaxNum + 1;
+                $this->ensureSplitTable($db, $tableName);
+                self::$hasTable[$connectionName][$tableName] = true;
+            } catch (\Throwable $error) {
+                if (!$this->isTableExistsError($error)) {
+                    Logger::systemLog('DB-SPLIT-ERROR')->error($error->getMessage());
+                    return;
                 }
-                $prefix        = $this->getPrefix();
-                $autoIncrement = (int) $autoIncrement;
-                //以基表 DDL 重建为单条原子建表语句：IF NOT EXISTS（并发安全、表已存在不报错）+
-                //出生即带 AUTO_INCREMENT，消除原 CREATE/ALTER 两步之间的空窗，
-                //杜绝并发窗口内插入导致的跨分片 ID 冲突
-                $createSql = $this->splitBuildCreateSql($prefix, $tableName, $autoIncrement);
-                if ($createSql !== null) {
-                    Db::connection($connectionName)
-                      ->statement($createSql);
-                } else {
-                    //兜底（几乎不触发）：取不到基表 DDL，退回 LIKE + ALTER 两步；
-                    //此路径无法做到原子，仍补上 ALTER 以保证自增基值不丢失
-                    Db::connection($connectionName)
-                      ->statement('CREATE TABLE IF NOT EXISTS `' . $prefix . $tableName . '` LIKE `' . $prefix . $this->baseTable . '`');
-                    if ($autoIncrement > 1) {
-                        Db::connection($connectionName)
-                          ->statement('ALTER TABLE `' . $prefix . $tableName . '` AUTO_INCREMENT=' . $autoIncrement);
-                    }
-                }
-            } catch (\Throwable $e) {
-                //表已存在（并发下其它协程/进程已抢先建好）属正常流程，落缓存继续；
-                //其它错误（连接/权限/磁盘等）才视为失败
-                if (!$this->isTableExistsError($e)) {
-                    Logger::systemLog('DB-SPLIT-ERROR')
-                          ->error($e->getMessage());
-                    return false;
-                }
+                self::$hasTable[$connectionName][$tableName] = true;
+            } finally {
+                Locker::unlock($key);
             }
         }
-        self::$hasTable[$connectionName][$tableName] = true;
-        if ($isCurrTable && empty($primaryId)) {
+        if ($current) {
             self::$currTable[$connectionName][$this->baseTable] = $tableName;
         }
-        return true;
     }
 
-    /**
-     * 以基表的完整 DDL 构建分表的单条原子建表语句。
-     * - 替换表名并加 IF NOT EXISTS：并发下只有一个真正建表，其余 no-op 不报错
-     * - 剥离基表自带的 AUTO_INCREMENT，避免分表继承主表计数器
-     * - 出生即写入分表应有的自增基值，消除 CREATE 与 ALTER 之间的空窗
-     * 取不到基表 DDL 时返回 null，由调用方退回 LIKE + ALTER 两步兜底。
-     * @param string $prefix 数据表前缀
-     * @param string $tableName 新分表逻辑名
-     * @param int $autoIncrement 分表初始自增值
-     */
-    private function splitBuildCreateSql(string $prefix, string $tableName, int $autoIncrement): ?string
+    private function ensureSplitTable(ConnectionInterface $db, string $tableName): void
     {
-        $baseFull = $prefix . $this->baseTable;
-        $newFull  = $prefix . $tableName;
+        $prefix = (string) $this->getPrefix();
+        $physical = $prefix . $tableName;
+        // 事务内连 information_schema 查询也可能提前建立 RR 快照，导致看不到随后创建的表。
+        if (!$db->transactionLevel() && !$db->getPdo()->inTransaction() && $this->hasTable($db, $physical)) {
+            return;
+        }
 
-        $rows      = Db::connection($this->getConnectionName())
-                       ->select('SHOW CREATE TABLE `' . $baseFull . '`');
-        $createSql = $rows[0]['Create Table'] ?? '';
-        if (empty($createSql)) {
-            return null;
+        $base = $prefix . $this->baseTable;
+        SplitTable::locked($db, $base, function ($ddl) use ($base, $physical, $tableName) {
+            if ($this->hasTable($ddl, $physical)) {
+                return;
+            }
+
+            if ($this->splitMode == self::SPLIT_MODE_NUM) {
+                // @00001 承载 1..M，@00002 承载 M+1..2M。
+                $number = (int) explode('@', $tableName)[1];
+                $next = max(0, $number - 1) * $this->splitMaxNum + 1;
+            } else {
+                $next = $this->nextSplitId($ddl, $base);
+            }
+            SplitTable::create($ddl, $base, $physical, $next);
+        });
+    }
+
+    private function numericShards(?ConnectionInterface $db = null): NumericShards
+    {
+        if (!$this->getIncrementing()) {
+            throw new \LogicException('Automatic numeric shards require an incrementing model key');
         }
-        //替换首个表名并补 IF NOT EXISTS
-        $createSql = preg_replace(
-            '/^CREATE TABLE `[^`]+`/',
-            'CREATE TABLE IF NOT EXISTS `' . $newFull . '`',
-            $createSql,
-            1
-        );
-        //去掉基表自带的 AUTO_INCREMENT 值
-        $createSql = preg_replace('/\s+AUTO_INCREMENT=\d+/i', '', $createSql);
-        //原子写入分表自增基值（=1 时用默认即可，无需显式设置）
-        if ($autoIncrement > 1) {
-            $createSql .= ' AUTO_INCREMENT=' . $autoIncrement;
+        return new NumericShards($db ?? $this->getConnection(), $this->baseTable, $this->getKeyName(), (int) $this->splitMaxNum);
+    }
+
+    protected function insertAndSetId(Builder $query, $attributes)
+    {
+        parent::insertAndSetId($query, $attributes);
+        if ($this->splitMode == self::SPLIT_MODE_NUM_AUTO) {
+            // created 事件和后续 save 必须使用刚写入的物理表。
+            $this->splitSetTableByPrimaryId($this->getKey());
+            $this->isAlias = true;
+            $this->syncOriginalAttribute($this->getKeyName());
         }
-        return $createSql;
+    }
+
+    private function nextSplitId(ConnectionInterface $ddl, string $base): int
+    {
+        // 只在本次独立建表连接上关闭 MySQL 8 的统计缓存。5.7 没有该变量。
+        if ($ddl->selectOne("SHOW VARIABLES LIKE 'information_schema_stats_expiry'", [], false)) {
+            $ddl->statement('SET SESSION information_schema_stats_expiry = 0');
+        }
+        $tables = $this->timeTables($ddl, $base);
+        if (!$tables) {
+            $row = (array) $ddl->selectOne(
+                'SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+                [$base], false
+            );
+            return (int) ($row['AUTO_INCREMENT'] ?? 1);
+        }
+        // MySQL 8 尚未打开的空表可能返回 NULL，下一张表仍须从 1 起预留间隔。
+        $next = max(1, (int) max($tables));
+        // 兼容用单张旧空表预设起点的库。活跃表和连续预建的空表都需要错开起点。
+        if (count($tables) === 1 && $next > 1) {
+            $table = array_key_first($tables);
+            $suffix = substr($table, strlen($base) + 1);
+            if ($this->isPastPeriod($suffix) && !$ddl->selectOne("SELECT 1 FROM `$table` LIMIT 1", [], false)) {
+                return $next;
+            }
+        }
+        return $next + $this->splitIdReserve;
+    }
+
+    private function isPastPeriod(string $suffix): bool
+    {
+        $previous = match ((int) $this->splitMode) {
+            self::SPLIT_MODE_YEAR => date('Y', strtotime('-1 year')),
+            self::SPLIT_MODE_MONTH => date('Y-m', strtotime('first day of last month')),
+            self::SPLIT_MODE_WEEK => date('o-W', strtotime('-1 week')),
+            default => date('Y-m-d', strtotime('yesterday')),
+        };
+        return strlen($suffix) === strlen($previous) && preg_match('/^\d{4}(-\d{2}){0,2}$/D', $suffix)
+            && $suffix < $previous;
     }
 
     /**
@@ -351,29 +324,52 @@ class BaseModel extends Model
         return false;
     }
 
-    private function hasTable($tableName)
+    private function hasTable(ConnectionInterface $db, string $physical): bool
     {
-        $database = $this->getDataBase();
-        $prefix   = $this->getPrefix();
-        $tables   = Db::connection($this->getConnectionName())
-                      ->select(
-                          'SELECT `TABLE_NAME` FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = ? AND `TABLE_NAME` = ?',
-                          [$database, $prefix . $tableName]
-                      );
-        return count($tables) > 0;
+        return (bool) $db->selectOne(
+            'SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+            [$physical], false
+        );
     }
 
-    private function splitGetCurrTableByNum()
+    /** 物理表名 => 当前自增值。按完整前缀匹配，避免 LIKE 将下划线当作通配符。 */
+    private function timeTables(ConnectionInterface $db, string $base): array
     {
-        $connectionName = $this->getConnectionName();
-        $tableName      = $this->baseTable . '@';
-        if (!empty(static::$currTable[$connectionName][$this->baseTable] ?? '')) {
-            $tableName = self::$currTable[$connectionName][$this->baseTable];
-        } else {
-            $mainTable = $this->splitGetMainTableData();
-            $tableName .= sprintf("%05d", ceil(($mainTable['AUTO_INCREMENT'] ?? 1) / $this->splitMaxNum));
+        $start = $base . '@';
+        $rows = $db->select(
+            "SELECT TABLE_NAME, AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_TYPE = 'BASE TABLE' AND LEFT(TABLE_NAME, CHAR_LENGTH(?)) = ?",
+            [$start, $start], false
+        );
+        $tables = [];
+        foreach ($rows as $row) {
+            $row = (array) $row;
+            $name = $row['TABLE_NAME'];
+            if (str_starts_with($name, $start) && preg_match('/^[a-zA-Z0-9_@-]+$/D', substr($name, strlen($start)))) {
+                $tables[$name] = $row['AUTO_INCREMENT'];
+            }
         }
-        return $tableName;
+        return $tables;
+    }
+
+    private function splitGetCurrTableByNum(): string
+    {
+        // 基表序号可能由其他进程推进。按写库实时自增值选表，不能永久复用当前进程的旧表名。
+        // SHOW CREATE 不会像 information_schema 查询一样在建表前打开事务的 RR 快照。
+        $base = $this->getPrefix() . $this->baseTable;
+        try {
+            $row = (array) $this->getConnection()->selectOne("SHOW CREATE TABLE `$base`", [], false);
+        } catch (QueryException $e) {
+            if (($e->errorInfo[1] ?? null) !== 1146) {
+                throw $e;
+            }
+            // 旧库可能只保留后缀表。沿用首表名，不尝试用缺失的模板建表。
+            return $this->splitGetTableByPrimaryIdModeNum(1);
+        }
+        preg_match('/\n\) ENGINE=\S+ AUTO_INCREMENT=(\d+)/i', $row['Create Table'], $matches);
+        $table = $this->splitGetTableByPrimaryIdModeNum($matches[1] ?? 1);
+        $this->splitCheckInitTable($table, true);
+        return $table;
     }
 
     private function splitGetCurrTableByTime()
@@ -401,52 +397,43 @@ class BaseModel extends Model
         return $tableName;
     }
 
-    private function splitGetTableByPrimaryIdModeTime($primaryId)
+    private function setTimeTableByPrimaryId($primaryId, bool $lookup = true): void
     {
-        $database  = $this->getDataBase();
-        $prefix    = $this->getPrefix();
-        $tableName = Db::connection($this->getConnectionName())
-                       ->select(
-                           'SELECT `TABLE_NAME` FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = ? AND `TABLE_NAME` LIKE ? AND `AUTO_INCREMENT` > ? ORDER BY `AUTO_INCREMENT` ASC LIMIT 1',
-                           [$database, $prefix . $this->baseTable . '@%', (int) $primaryId]
-                       );
-        $tableName = $tableName[0] ?? null;
-        $tableName = $tableName['TABLE_NAME'] ?? null;
-        //information_schema 返回的是物理表名(含连接前缀);剥掉前缀返回逻辑名——否则 setTable() 拿到带前缀名、
-        //grammar 再加一次前缀 → 双前缀、表不存在(DB 前缀为空时不可见,故此前 e2e 未暴露)。
-        if ($tableName !== null && !empty($prefix) && str_starts_with($tableName, $prefix)) {
-            $tableName = substr($tableName, strlen($prefix));
+        // 显式选表必须唯一命中。仅在属性里带主键的 new Model(...) 仍可新增。
+        $this->splitIdFound = $lookup ? false : null;
+        $db = $this->getConnection();
+        $prefix = (string) $this->getPrefix();
+        $tables = $this->timeTables($db, $prefix . $this->baseTable);
+        $key = $db->getQueryGrammar()->wrap($this->getKeyName());
+        $match = null;
+        // 自增值不能证明归属。用业务写连接按实际主键点查，事务中也能看到自己的写入。
+        foreach (array_chunk(array_keys($tables), 64) as $batch) {
+            $sql = [];
+            $bindings = [];
+            foreach ($batch as $table) {
+                $sql[] = "SELECT ? AS shard FROM `$table` WHERE $key = ?";
+                array_push($bindings, $table, $primaryId);
+            }
+            foreach ($db->select(implode(' UNION ALL ', $sql) . ' LIMIT 2', $bindings, false) as $row) {
+                if ($match !== null) {
+                    Logger::stdoutLog()->warning('Ambiguous split ID, use withTable() [{table}]', ['table' => $this->baseTable]);
+                    return;
+                }
+                $match = substr(((array) $row)['shard'], strlen($prefix));
+                $this->setTable($match);
+                $this->splitIdFound = false;
+                self::$hasTable[$this->getConnectionName()][$match] = true;
+            }
         }
-        return $tableName;
+        if ($match !== null) {
+            $this->splitIdFound = true;
+        }
     }
 
-    private function splitGetPrevTableData()
+    public function setTable($table)
     {
-        $database  = $this->getDataBase();
-        $prefix    = $this->getPrefix();
-        $prevTable = Db::connection($this->getConnectionName())
-                       ->select(
-                           'SELECT `TABLE_NAME`,`AUTO_INCREMENT` FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = ? AND `TABLE_NAME` LIKE ? ORDER BY `TABLE_NAME` DESC LIMIT 1',
-                           [$database, $prefix . $this->baseTable . '@%']
-                       );
-        $prevTable = $prevTable[0] ?? [];
-        if (empty($prevTable)) {
-            $prevTable = $this->splitGetMainTableData();
-        }
-        return $prevTable;
-    }
-
-    private function splitGetMainTableData()
-    {
-        $database  = $this->getDataBase();
-        $prefix    = $this->getPrefix();
-        $prevTable = Db::connection($this->getConnectionName())
-                       ->select(
-                           'SELECT `TABLE_NAME`,`AUTO_INCREMENT` FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = ? AND `TABLE_NAME` = ? ORDER BY `TABLE_NAME` DESC LIMIT 1',
-                           [$database, $prefix . $this->baseTable]
-                       );
-        $prevTable = $prevTable[0] ?? [];
-        return $prevTable;
+        $this->splitIdFound = null;
+        return parent::setTable($table);
     }
 
     /**
@@ -456,23 +443,17 @@ class BaseModel extends Model
      */
     public function splitSetTableByPrimaryId($primaryId)
     {
-        if ($this->splitMode != self::SPLIT_MODE_NO) {
-            if (in_array(
-                $this->splitMode,
-                [
-                    self::SPLIT_MODE_YEAR,
-                    self::SPLIT_MODE_MONTH,
-                    self::SPLIT_MODE_DAY,
-                    self::SPLIT_MODE_WEEK,
-                ]
-            )) {
-                $tableName = $this->splitGetTableByPrimaryIdModeTime($primaryId);
-            } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
-                $tableName = $this->splitGetTableByPrimaryIdModeNum($primaryId);
+        if ($this->splitMode == self::SPLIT_MODE_NUM_AUTO) {
+            $this->setTable($this->numericShards()->forId($primaryId));
+        } elseif ($this->splitMode == self::SPLIT_MODE_NUM) {
+            $table = $this->splitGetTableByPrimaryIdModeNum($primaryId);
+            if ($this->table === null && $primaryId) {
+                // 首次直接按 ID 选表时，和 query(null, $connection, $id) 一样初始化目标表。
+                $this->splitCheckInitTable($table, false);
             }
-            if (!empty($tableName)) {
-                $this->setTable($tableName);
-            }
+            $this->setTable($table);
+        } elseif (in_array($this->splitMode, [self::SPLIT_MODE_YEAR, self::SPLIT_MODE_MONTH, self::SPLIT_MODE_DAY, self::SPLIT_MODE_WEEK])) {
+            $this->setTimeTableByPrimaryId($primaryId);
         }
         return $this;
     }
@@ -530,14 +511,9 @@ class BaseModel extends Model
      */
     public static function query($alias = null, $connection = null, $primaryId = null, $tableName = null)
     {
-        //$primaryId 传入构造:分表读路径直达目标分表并 ensure 之,不再先初始化当前分表(省多余 check/DDL)
         $instance = new static([], $connection, $tableName, $primaryId);
         if (!empty($alias)) {
             $instance->setAlias($alias);
-        }
-        if (!empty($primaryId)) {
-            //与构造内路由一致(同一 splitGetTableByPrimaryId*),作最终表名兜底,幂等
-            $instance->splitSetTableByPrimaryId($primaryId);
         }
         //IDE会提示类型不一致，忽略
         return $instance->newQuery();
@@ -635,7 +611,11 @@ class BaseModel extends Model
      */
     public static function tableName($alias = null)
     {
-        return (new static())->getTable($alias);
+        $model = new static();
+        if ($model->splitMode == self::SPLIT_MODE_NUM_AUTO) {
+            $model->setTable($model->numericShards()->current() ?? throw new \LogicException('No numeric shard yet'));
+        }
+        return $model->getTable($alias);
     }
 
     /**
@@ -663,6 +643,9 @@ class BaseModel extends Model
      */
     public function getTable($alias = null): string
     {
+        if ($this->table === null && $this->splitMode == self::SPLIT_MODE_NUM) {
+            $this->setTable($this->splitGetCurrTableByNum());
+        }
         $table = $this->table ?? Str::snake(Str::pluralStudly(class_basename($this)));
         if ($this->isAlias) {
             $alias = $alias ?? $this->alias;
@@ -702,7 +685,7 @@ class BaseModel extends Model
             return $column;
         }
         if (empty($this->alias)) {
-            $this->alias = $this->table;
+            $this->alias = $this->splitMode == self::SPLIT_MODE_NUM ? $this->getTable('') : $this->table;
         }
 
         return $this->alias . '.' . $column;
@@ -723,6 +706,22 @@ class BaseModel extends Model
         return parent::save($options);
     }
 
+    protected function performInsert(Builder $query)
+    {
+        if ($this->splitIdFound !== false) {
+            return parent::performInsert($query);
+        }
+        // 手动选表未命中后仍可新增，created 中再次保存也应指向刚插入的行。
+        $this->splitIdFound = null;
+        try {
+            return parent::performInsert($query);
+        } finally {
+            if (!$this->exists) {
+                $this->splitIdFound = false;
+            }
+        }
+    }
+
     /**
      * Create a new instance of the given model.
      *
@@ -732,13 +731,27 @@ class BaseModel extends Model
      */
     public function newInstance($attributes = [], $exists = false)
     {
-        if ($exists) {
-            $this->isAlias = true;
-        } else {
-            $this->isAlias = false;
+        $auto = $this->splitMode == self::SPLIT_MODE_NUM_AUTO;
+        if (!$auto && $this->splitMode != self::SPLIT_MODE_NO) {
+            $suffix = explode('@', $this->table ?? $this->getTable(''), 2)[1] ?? null;
         }
-
-        return parent::newInstance($attributes, $exists);
+        if (isset($suffix)) {
+            // 框架默认先 new static() 后才切换连接和表名，水合历史行时会误建默认库的当前表。
+            $model = new static((array) $attributes, $this->getConnectionName(), $suffix);
+            $model->exists = $exists;
+            $model->mergeCasts($this->casts);
+        } else {
+            $model = parent::newInstance($attributes, $exists);
+            // 框架复制 getTable()，不能把 AS 别名存进物理表名，也不能改变原模型的别名开关。
+            if ($this->alias) {
+                $model->setTable($this->getTable(''));
+            }
+        }
+        // cursor() 直接水合已有行。create() 和 hydrate() 的中间实例沿用原有规则。
+        if ($exists || $auto) {
+            $model->setAlias($this->alias);
+        }
+        return $model;
     }
 
 }

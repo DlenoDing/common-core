@@ -18,8 +18,6 @@ class ErrorOutLog
     const LOG_ERROR = 'error';
     const LOG_ALERT = 'alert';
 
-    private static $traceConf = null;
-
     /**
      * 输出接口日志
      * @param \Throwable $throwable
@@ -89,17 +87,10 @@ class ErrorOutLog
                 }
 
                 //发送钉钉消息
-                if ($notice) {
-                    if (class_exists(Robot::class)) {
-                        if (empty(self::$traceConf)) {
-                            self::$traceConf = config('dingtalk.trace', 'default');
-                            $config    = config('dingtalk.configs.' . self::$traceConf);
-                            if (empty($config)) {
-                                self::$traceConf = 'default';
-                            }
-                        }
-                        Robot::get(self::$traceConf)
-                             ->exception($throwable);
+                if ($notice && class_exists(Robot::class)) {
+                    $trace = config('dingtalk.trace', 'default');
+                    if (is_string($trace) && $trace !== '' && config('dingtalk.configs.' . $trace)) {
+                        Robot::get($trace)->exception($throwable);
                     }
                 }
             }

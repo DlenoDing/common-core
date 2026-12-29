@@ -2,13 +2,13 @@
 
 namespace Dleno\CommonCore\JsonRpc;
 
-use Hyperf\Context\Context;
-use Hyperf\Coroutine\Coroutine;
 use Dleno\CommonCore\Conf\RequestConf;
 use Dleno\CommonCore\Conf\RpcContextConf;
+use Dleno\CommonCore\Exception\RpcRetryUnconfirmed;
 use Dleno\CommonCore\Exception\ServerException;
 use Dleno\CommonCore\Tools\Amqp\Producer;
 use Dleno\CommonCore\Tools\Server;
+use Hyperf\Context\Context;
 
 /**
  * rpc MQ异步调用
@@ -99,18 +99,39 @@ class RpcMqCall
                 $number = $number + 1;
                 if ($number <= $retry) {
                     $data['number'] = $number;
-                    //用 Hyperf Coroutine::create(覆盖版会复制 app.global_context,继承 traceId/语言/时区等),
-                    //避免裸 \go() 丢失父协程上下文;sleep 用 \Swoole\Coroutine::sleep(真协程让出),
-                    //避免被 class_map 覆盖的 Coroutine::sleep(同步 usleep)阻塞 Worker
-                    Coroutine::create(function () use ($producerName, $data, $delay) {
-                        \Swoole\Coroutine::sleep($delay);
-                        $message = new $producerName($data);
-                        Producer::send($message, true);
-                    });
+                    self::retryMessage($producerName, $data, $delay, $e);
                 }
             }
             //保留原始异常(类型/code/堆栈)为 previous,ErrorOutLog 会一并记日志,便于定位真实出错点
             throw new ServerException($className.'::'.$callback[1]."\r\n".$e->getMessage(), 0, [], [], $e);
         }
+    }
+
+    private static function retryMessage(string $producerName, array $data, float $delay, \Throwable $cause): void
+    {
+        try {
+            $message = new $producerName($data);
+            // 构造或序列化错误不能靠原消息反复回队解决。
+            $message->payload();
+        } catch (\Throwable $error) {
+            throw new ServerException('RPC retry message failed: ' . $error->getMessage(), 0, [], [], $cause);
+        }
+
+        // 保持原消息未确认，直到重投收到 broker 确认。等待只挂起当前消费协程。
+        if ($delay > 0) {
+            \Swoole\Coroutine::sleep($delay);
+        }
+        try {
+            if (Producer::send($message, true)) {
+                return;
+            }
+            $reason = 'no publisher confirmation';
+        } catch (\Throwable $error) {
+            $reason = $error::class;
+        }
+        if ($delay < 1) {
+            \Swoole\Coroutine::sleep(1 - max(0, $delay));
+        }
+        throw new RpcRetryUnconfirmed('RPC retry unconfirmed: ' . $reason, 0, ['reason' => $reason], [], $cause);
     }
 }

@@ -97,6 +97,54 @@ class HttpClientCurlTest extends TestCase
         return [$dir . '/curl-test.crt', $dir . '/curl-test.key'];
     }
 
+    public function testQueryAndFormBytesAcrossClients(): void
+    {
+        $form = 'application/x-www-form-urlencoded';
+        $json = 'application/json; charset=utf-8';
+        $text = new class implements \Stringable {
+            public string $public = 'ok';
+            private string $private = 'local';
+            public function __toString(): string { return '{"x":1}'; }
+        };
+        $expected = [];
+        $received = [];
+        $this->setConfig('http_client.driver_pool', ['min_connections' => 0]);
+        $this->setConfig('http_client.internal_pool', ['min_connections' => 0, 'health_path' => null]);
+        try {
+            $this->serve(static function ($request, $response) use (&$received) {
+                $head = explode("\r\n\r\n", $request->getData(), 2)[0];
+                preg_match_all('/^content-type: *([^\r\n]+)/im', $head, $types);
+                $received[] = [$request->server['query_string'] ?? '', $types[1], $request->getContent()];
+                $response->end('ok');
+            }, function (int $port) use ($form, $json, $text, &$expected) {
+                $url = "http://127.0.0.1:{$port}/";
+                foreach ([[], self::CURL] as $options) {
+                    HttpClient::get($url . '?x=1#part', ['page' => 2], [], 3, $options);
+                    $expected[] = ['x=1&page=2', [$json], ''];
+                    HttpClient::get($url . '#part?ignored=1', $text, [], 3, $options);
+                    $expected[] = ['public=ok', [$json], ''];
+                    foreach ([
+                        [[], [], $form, ''],
+                        [(object) ['a' => ['b' => 'a b']], [], $form, 'a%5Bb%5D=a+b'],
+                        [$text, [], $json, (string) $text],
+                        ['{}', ['Content-Type' => 'old', 'content-type' => 'application/custom'], 'application/custom', '{}'],
+                        [['key' => 'b'], ['content-type' => $form . '; charset=UTF-8'], $form . '; charset=UTF-8', 'key=b'],
+                    ] as [$data, $headers, $type, $body]) {
+                        HttpClient::post($url, $data, $headers, 3, $options);
+                        $expected[] = ['', [$type], $body];
+                    }
+                }
+                foreach (['postPooled', 'postInternal'] as $method) {
+                    HttpClient::$method($url, ['v' => 1], [], 3);
+                    $expected[] = ['', [$form], 'v=1'];
+                }
+            });
+            self::assertSame($expected, $received);
+        } finally {
+            ElasticHttpPool::shutdown();
+        }
+    }
+
     public function testClientSwitchByHostAndByCall(): void
     {
         $ok    = static fn ($request, $response) => $response->end('ok');

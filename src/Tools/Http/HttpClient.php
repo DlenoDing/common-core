@@ -110,14 +110,19 @@ class HttpClient
         return ElasticHttpPool::request('driver', $url, $data, $method, $header, $timeout, $options);
     }
 
-    private static function pooledRequest(string $kind, string $url, $data, string $method, array $headers, $timeout): array
+    /** 合并默认头并编码表单。SDK 请求由调用者提供完整报文，不经过这里。 */
+    private static function prepareRequest(string $host, string $method, $data, array $headers): array
     {
-        $parsed = parse_url($url);
-        if (!is_array($parsed) || empty($parsed['host'])) throw new \InvalidArgumentException('Invalid pooled HTTP URL');
-        $host = $parsed['host'];
-        if ($kind === 'internal' && isset($parsed['port'])
-            && $parsed['port'] !== (($parsed['scheme'] ?? '') === 'https' ? 443 : 80)) $host .= ':' . $parsed['port'];
         $merged = array_merge(self::$defaultHeader, ['Host' => $host]);
+        if (in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+            if ($data instanceof \Stringable) {
+                $data = (string) $data;
+            } elseif (is_array($data) || is_object($data)) {
+                // 先编码，避免 Swoole 对数组自动追加第二个 Content-Type。
+                $merged['Content-Type'] = 'application/x-www-form-urlencoded';
+                $data = http_build_query($data);
+            }
+        }
         $names = array_combine(array_map('strtolower', array_keys($merged)), array_keys($merged));
         foreach ($headers as $name => $value) {
             $lower = strtolower($name);
@@ -125,7 +130,17 @@ class HttpClient
             $merged[$canonical] = $value;
             $names[$lower] = $canonical;
         }
-        $headers = $merged;
+        return [$data, $merged];
+    }
+
+    private static function pooledRequest(string $kind, string $url, $data, string $method, array $headers, $timeout): array
+    {
+        $parsed = parse_url($url);
+        if (!is_array($parsed) || empty($parsed['host'])) throw new \InvalidArgumentException('Invalid pooled HTTP URL');
+        $host = $parsed['host'];
+        if ($kind === 'internal' && isset($parsed['port'])
+            && $parsed['port'] !== (($parsed['scheme'] ?? '') === 'https' ? 443 : 80)) $host .= ':' . $parsed['port'];
+        [$data, $headers] = self::prepareRequest($host, $method, $data, $headers);
         $options = self::poolOptions($kind, $url);
         if ($kind === 'internal') $options['transport'] = array_replace($options['transport'], [
             'ssl_verify_peer' => true, 'ssl_allow_self_signed' => false,
@@ -263,15 +278,8 @@ class HttpClient
                 array_replace($settings, self::transportFor($parsed['host']), $options),
                 self::OWN_TRANSPORT_KEYS
             ));
-            $client->setHeaders(
-                array_merge(
-                    self::$defaultHeader,
-                    [
-                        'Host' => $parsed['host'],
-                    ],
-                    $header
-                )
-            );
+            [$data, $header] = self::prepareRequest($parsed['host'], $method, $data, $header);
+            $client->setHeaders($header);
 
             $path = ($parsed['path'] ?? '/') . (isset($parsed['query']) ? '?' . $parsed['query'] : '');
             if ($method == 'POST') {
@@ -328,10 +336,6 @@ class HttpClient
      */
     public static function curlRequest(string $url, $data, $method = 'POST', array $header = [], $timeout = self::DEFAULT_TIMEOUT, bool $verify = true, array $options = [])
     {
-        if (is_array($data) || is_object($data)) {
-            $data = http_build_query($data);
-        }
-
         $parsedUrl = parse_url($url);
         if (!is_array($parsedUrl) || empty($parsedUrl['host'])) {
             throw new \InvalidArgumentException("Invalid URL: {$url}");
@@ -386,13 +390,7 @@ class HttpClient
             //头包含在输出中
             curl_setopt($ch, CURLOPT_HEADER, true);
             //请求发送头
-            $header = array_merge(
-                self::$defaultHeader,
-                [
-                    'Host' => $parsedUrl['host'],
-                ],
-                $header
-            );
+            [$data, $header] = self::prepareRequest($parsedUrl['host'], $method, $data, $header);
             array_walk(
                 $header,
                 function (&$val, $key) {
@@ -418,6 +416,7 @@ class HttpClient
                 curl_setopt($ch, CURLOPT_CUSTOMREQUEST, "PATCH");
                 curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
             } else {
+                $url = explode('#', $url, 2)[0];
                 $query = self::buildQuery($data);
                 if ($query !== '') {
                     if (isset($parsedUrl['query'])) {
@@ -506,12 +505,6 @@ class HttpClient
     }
 
     /**
-     * 构造 GET query 字符串。
-     * 注意:不能用 truthy 判断,$data 为 0/'0' 时应保留;null/false/空串表示不追加 query。
-     * @param string|array|object|null|false $data
-     * @return string
-     */
-    /**
      * 读取 http_client.transport 配置:['default' => [...], 'hosts' => ['域名' => [...]]]。
      * 键为 Swoole 协程 HTTP 客户端 set() 的选项名(如 ssl_ecdh_curve、connect_timeout),另有本类自己的 client、http_version。
      * 域名含点,不能用 config('http_client.transport.hosts.域名') 的点路径读取,这里整体取数组再按小写域名索引。
@@ -537,10 +530,16 @@ class HttpClient
         return array_replace($conf['default'], $conf['hosts'][strtolower($host)] ?? []);
     }
 
+    /**
+     * 构造 GET query 字符串。
+     * 注意:不能用 truthy 判断,$data 为 0/'0' 时应保留;null/false/空串表示不追加 query。
+     * @param string|array|object|null|false $data
+     * @return string
+     */
     private static function buildQuery($data): string
     {
         if (is_array($data) || is_object($data)) {
-            return http_build_query((array)$data);
+            return http_build_query($data);
         }
         if ($data === null || $data === false || $data === '') {
             return '';
