@@ -178,6 +178,10 @@ function checkRouting($db): void
             && array_column(iterator_to_array((clone $q)->cursor()), 'log_id') === [10001, 1]
             && $page['pager']['itemTotal'] === 2 && array_column($page['list'], 'log_id') === [10001, 1], 'empty UNION head');
     }
+    $q = Ledger::query()->select('log_id')->whereKey([1, 10001])->groupBy('log_id')->orderBy('log_id')->limit(1)
+        ->unionAll(Ledger::query()->select('log_id')->whereKey(1));
+    check((clone $q)->groupCount() === 2 && (clone $q)->pager(['*'], 5, 1)['pager']['itemTotal'] === 2
+        && $q->paginate(5, ['*'], 'page', 1)->total() === 2, 'UNION count across shards');
     $q = Ledger::query()->whereKey(1)->unionAll(Ledger::query()->whereKey(10001));
     check($q->orderByDesc('log_id')->first()?->getTable('') === 'qty@000002', 'UNION model table');
     $shows = 0;

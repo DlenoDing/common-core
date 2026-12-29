@@ -181,13 +181,13 @@ class BaseModel extends Model
                 }
             }
             if ($this->table !== null) {
-                $this->splitCheckInitTable($this->getTable(''), !$explicit && !$primaryId && $this->splitIdFound === null);
+                $this->splitCheckInitTable($this->getTable(''), !$explicit && !$primaryId && $this->splitIdFound === null, $explicit);
             }
         }
         parent::__construct($attributes);
     }
 
-    private function splitCheckInitTable(string $tableName, bool $current): void
+    private function splitCheckInitTable(string $tableName, bool $current, bool $explicit = false): void
     {
         $connectionName = $this->getConnectionName();
         if (!preg_match('/^[A-Za-z0-9_@\-]+$/D', $tableName)) {
@@ -202,12 +202,22 @@ class BaseModel extends Model
             if (!Locker::lock($key)) {
                 continue;
             }
+            $missing = false;
             try {
-                $this->ensureSplitTable($db, $tableName);
+                // 事务内连 information_schema 查询也可能提前建立 RR 快照，导致看不到随后创建的表。
+                $inTransaction = $db->transactionLevel() || $db->getPdo()->inTransaction();
+                if ($inTransaction || !$this->hasTable($db, $db->getTablePrefix() . $tableName)) {
+                    $missing = !$inTransaction;
+                    $this->createSplitTable($db, $tableName);
+                }
                 self::$hasTable[$connectionName][$tableName] = true;
             } catch (\Throwable $error) {
                 if (!$this->isTableExistsError($error)) {
                     Logger::systemLog('DB-SPLIT-ERROR')->error($error->getMessage());
+                    // 确认缺表又建不出时，让 withTable() 的调用方知道预建失败。其余情况表可能已存在，仍由后续读写决定。
+                    if ($explicit && $missing) {
+                        throw $error;
+                    }
                     return;
                 }
                 self::$hasTable[$connectionName][$tableName] = true;
@@ -220,15 +230,10 @@ class BaseModel extends Model
         }
     }
 
-    private function ensureSplitTable(ConnectionInterface $db, string $tableName): void
+    private function createSplitTable(ConnectionInterface $db, string $tableName): void
     {
-        $prefix = (string) $this->getPrefix();
+        $prefix = $db->getTablePrefix();
         $physical = $prefix . $tableName;
-        // 事务内连 information_schema 查询也可能提前建立 RR 快照，导致看不到随后创建的表。
-        if (!$db->transactionLevel() && !$db->getPdo()->inTransaction() && $this->hasTable($db, $physical)) {
-            return;
-        }
-
         $base = $prefix . $this->baseTable;
         SplitTable::locked($db, $base, function ($ddl) use ($base, $physical, $tableName) {
             if ($this->hasTable($ddl, $physical)) {

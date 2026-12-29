@@ -33,11 +33,121 @@ class Numbered extends Monthly
 }
 class ConcurrentMonth extends Monthly { protected ?string $table = 'race'; }
 class ManualList extends Numbered { protected ?string $table = 'manual_list'; }
+class PrepareMonth extends Monthly
+{
+    protected ?string $table = 'prepare_log';
+    protected ?string $connection = null; // 关联时继承父模型的连接
+}
+class UnionNotes extends Notes
+{
+    protected ?string $table = 'union_notes';
+    protected ?string $connection = 'tenant';
+    public function months() { return $this->hasMany(PrepareMonth::class, 'hits', 'log_id'); }
+}
 class PageLedger extends Monthly
 {
     protected ?string $table = 'page_ledger';
     protected $splitMode = self::SPLIT_MODE_NUM_AUTO;
     protected $splitMaxNum = 2;
+}
+
+function checkPrepareFailure($db, $config): void
+{
+    $month = date('Y-m', strtotime('first day of next month')); // 不能与当前分表重合
+    // 默认库没有模板表。不带后缀的构造只记日志，跨连接关联仍可建立。
+    $config->set('databases.default', ['prefix' => 'none_'] + $config->get('databases.tenant'));
+    new PrepareMonth();
+    $known = new ReflectionProperty(BaseModel::class, 'hasTable');
+    $forget = fn () => $known->setValue(null, []);
+    $lockFails = static function ($sql) {
+        if (str_contains($sql, 'GET_LOCK(')) {
+            throw new RuntimeException('lock unavailable');
+        }
+    };
+    Hyperf\Database\Connection::beforeExecuting($lockFails);
+    try {
+        PrepareMonth::withTable($month, 'tenant');
+        throw new LogicException('prepare failure was hidden');
+    } catch (RuntimeException $e) {
+        check($e->getMessage() === 'lock unavailable', 'original prepare error');
+    } finally {
+        Hyperf\Database\Connection::clearBeforeExecutingCallbacks();
+    }
+    check(PrepareMonth::withTable($month, 'tenant')->insertGetId(['note' => 'ready']) === 1, 'prepare again');
+
+    // 写库连不上时，仍可从读库读取已有分表。
+    $config->set('databases.no_writer', [
+        'read' => ['host' => 'mysql'], 'write' => ['host' => '127.0.0.1', 'port' => 1],
+    ] + $config->get('databases.tenant'));
+    $forget();
+    check(PrepareMonth::withTable($month, 'no_writer')->get()->pluck('note')->all() === ['ready'], 'read without writer');
+
+    // 模型未指定连接时使用默认库及其表前缀。
+    $db->statement("CREATE TABLE `none_prepare_log@$month` LIKE p_prepare_log");
+    $forget();
+    check(PrepareMonth::withTable($month)->count() === 0, 'default connection prefix');
+
+    PrepareMonth::on('tenant')->insert(['note' => 'child', 'hits' => 1]);
+    $parent = UnionNotes::query()->find(1);
+    Hyperf\Database\Connection::beforeExecuting($lockFails);
+    $db->beginTransaction();
+    try {
+        // 事务内首次访问已有分表会直接取锁。取锁失败不影响已有表的读写。
+        $forget();
+        check(PrepareMonth::on('tenant')->get()->count() === 1, 'hydrate in transaction');
+        $forget();
+        check(PrepareMonth::on('tenant')->create(['note' => 'new'])->exists, 'create in transaction');
+        $forget();
+        check($parent->months()->get()->pluck('note')->all() === ['child'], 'relation in transaction');
+        $forget();
+        check(PrepareMonth::withTable($month, 'tenant')->value('note') === 'ready', 'existing shard in transaction');
+    } finally {
+        $db->rollBack();
+        Hyperf\Database\Connection::clearBeforeExecutingCallbacks();
+    }
+    echo "prepare failure surfaced before transactions, existing shards unaffected OK\n";
+}
+
+function checkUnionCounts($db): void
+{
+    $ids = fn () => UnionNotes::query()->select('log_id');
+    $first = fn () => $ids()->groupBy('log_id')->orderBy('log_id')->limit(1);
+    $cases = [
+        'branch limit' => [$first()->unionAll($ids()->where('log_id', 4)), 2],
+        'distinct' => [$first()->union($ids()->where('log_id', 1)), 1],
+        'all' => [$first()->unionAll($ids()->where('log_id', 1)), 2],
+        'outer page' => [$ids()->groupBy('log_id')->unionAll($ids())->orderBy('log_id')->offset(6)->limit(1), 8],
+        'branch order binding' => [$ids()->groupBy('log_id')->orderByRaw('log_id = ? DESC', [3])->limit(1)->unionAll($ids()), 5],
+        'union order binding' => [$ids()->groupBy('log_id')->unionAll($ids())->orderByRaw('log_id = ? DESC', [3]), 8],
+    ];
+    foreach ($cases as $name => [$query, $total]) {
+        check((clone $query)->groupCount() === $total, "$name groupCount");
+        foreach ([1, 2] as $number) {
+            $rows = min(5, max(0, $total - 5 * ($number - 1)));
+            $page = (clone $query)->pager(['*'], 5, $number);
+            check($page['pager']['itemTotal'] === $total && count($page['list']) === $rows, "$name pager");
+            $page = (clone $query)->paginate(5, ['*'], 'page', $number);
+            check($page->total() === $total && count($page->items()) === $rows, "$name paginate");
+        }
+    }
+    $columns = [
+        [UnionNotes::query()->join('notes as n', 'n.hits', '=', 'union_notes.hits', 'left')->groupBy('union_notes.log_id')
+            ->unionAll(UnionNotes::query()->select('union_notes.*')), ['union_notes.*'], 8],
+        [UnionNotes::query()->unionAll($ids()), ['log_id'], 8],
+    ];
+    foreach ($columns as [$query, $select, $total]) {
+        $base = (clone $query)->toBase()->paginate(5, $select, 'page', 2);
+        check($base->total() === $total && count($base->items()) === 3
+            && (clone $query)->paginate(5, $select, 'page', 1)->total() === $total
+            && $query->pager($select, 5, 1)['pager']['itemTotal'] === $total, 'page columns');
+    }
+    $both = UnionNotes::query()->unionAll(UnionNotes::query())->toBase();
+    check($both->getCountForPagination(['log_id']) === 8 && $both->getCountForPagination() === 8, 'count column');
+    // 首分支按 ID 找不到分表时，其余分支仍要计入。
+    $missing = EmptyMonth::query(null, 'tenant', 975310000)->select('log_id')->unionAll($ids());
+    check((clone $missing)->groupCount() === 4 && (clone $missing)->pager(['*'], 5, 1)['pager']['itemTotal'] === 4
+        && $missing->paginate(5, ['*'], 'page', 1)->total() === 4, 'missing first shard');
+    echo "UNION totals for groupCount, pager and paginate OK\n";
 }
 
 function checkManualList($db): void
@@ -282,6 +392,15 @@ function checkReadWritePagination($db, $config): void
     }
     $month = Monthly::on('split', null, 500)->select('log_id')->groupBy('log_id')->orderBy('log_id');
     $count = $db->table('notes')->selectRaw('COUNT(*)')->where('note', 'a');
+    $union = Notes::on('split')->select('log_id')->groupBy('log_id')->unionAll(Notes::on('split')->select('log_id'));
+    foreach ([2, 6] as $total) {
+        $page = (clone $union)->pager(['*'], 10, 1);
+        check($page['pager']['itemTotal'] === $total && count($page['list']) === $total, 'UNION pager routing');
+        $page = (clone $union)->paginate(10, ['*'], 'page', 1);
+        check($page->total() === $total && count($page->items()) === $total
+            && (clone $union)->groupCount() === $total, 'UNION count routing');
+        $union->useWritePdo();
+    }
     $sort = Notes::on('split')->selectRaw('MAX(log_id)')->toBase();
     foreach ([[$group, [1, 2, 3]], [$month, [500, 501, 502]]] as [$query, $ids]) {
         $rows = (clone $query)->addSelect(['total' => $count])->orderBy($sort)->get();
@@ -325,7 +444,7 @@ Swoole\Coroutine\run(function () use ($argv, $config) {
 
     $version = $db->getPdo()->query('SELECT VERSION()')->fetchColumn();
     echo "MySQL $version\n";
-    foreach (['notes', 'task_log', 'taskXlog@2020-01', 'first_month', 'empty_month', 'numbered', 'race'] as $name) {
+    foreach (['notes', 'task_log', 'taskXlog@2020-01', 'first_month', 'empty_month', 'numbered', 'race', 'prepare_log', 'union_notes'] as $name) {
         $db->statement("CREATE TABLE `p_$name` (log_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, note VARCHAR(50), hits INT DEFAULT 0) ENGINE=InnoDB");
     }
     // 连续预建，不先查询或写入首张空表。MySQL 8 可能还没有初始化它的自增计数。
@@ -346,6 +465,9 @@ Swoole\Coroutine\run(function () use ($argv, $config) {
     check(!Numbered::withTable('00001')->exists(), 'explicit numeric shard');
     echo "date and number rollback, numeric rollover OK\n";
     checkManualList($db);
+    $db->table('union_notes')->insert(array_fill(0, 4, ['note' => 'u']));
+    checkUnionCounts($db);
+    checkPrepareFailure($db, $config);
 
     // ById 从写库定位和回读，读库不可达也不能改变结果。
     $config->set('databases.writer', [

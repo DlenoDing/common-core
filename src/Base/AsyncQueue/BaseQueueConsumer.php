@@ -26,7 +26,8 @@ class BaseQueueConsumer extends AbstractProcess
 
     protected int $reloadCount = 3;
 
-    private int|false $reloadTimer = false;
+    // 每次 handle() 独立的恢复状态。协程服务下多个 handle() 会共用本对象。
+    private ?\stdClass $recovery = null;
 
     /**
      * 运行期间是否周期恢复 timeout 通道（默认关闭）。
@@ -70,6 +71,7 @@ class BaseQueueConsumer extends AbstractProcess
             return;
         }
         //开始reload机制，处理发布时的中断任务
+        $recovery = $this->recovery = (object) ['active' => true, 'timer' => false];
         $this->reloadChannels();
 
         //运行期周期恢复 timeout 通道：关闭时不创建定时器
@@ -93,9 +95,9 @@ class BaseQueueConsumer extends AbstractProcess
         try {
             $this->driver->consume();
         } finally {
-            if ($this->reloadTimer !== false) {
-                \Swoole\Timer::clear($this->reloadTimer);
-                $this->reloadTimer = false;
+            $recovery->active = false;
+            if ($recovery->timer !== false) {
+                \Swoole\Timer::clear($recovery->timer);
             }
             if ($timer !== false) {
                 \Swoole\Timer::clear($timer);
@@ -105,16 +107,19 @@ class BaseQueueConsumer extends AbstractProcess
 
     protected function reloadChannels($i = null)
     {
-        $this->reloadRound($this->reloadChannel, $i ?? $this->reloadCount, $i === null);
+        // 子类可能重写 handle() 后直接调用本方法。
+        $this->recovery ??= (object) ['active' => true, 'timer' => false];
+        $this->reloadRound($this->reloadChannel, $i ?? $this->reloadCount, $this->recovery, $i === null);
     }
 
-    private function reloadRound(array $channels, int $remaining, bool $first = false): void
+    private function reloadRound(array $channels, int $remaining, \stdClass $recovery, bool $first = false): void
     {
-        if (!ProcessManager::isRunning()) {
-            return;
-        }
         $failed = [];
         foreach ($channels as $channel) {
+            // reload 等待期间消费可能已经结束。
+            if (!$recovery->active || !ProcessManager::isRunning()) {
+                return;
+            }
             try {
                 $this->driver->reload($channel);
             } catch (\Throwable $error) {
@@ -133,13 +138,13 @@ class BaseQueueConsumer extends AbstractProcess
             $channels = $failed;
             $remaining = 1;
         }
-        if (!$channels || !ProcessManager::isRunning()) {
+        if (!$channels || !$recovery->active || !ProcessManager::isRunning()) {
             return;
         }
         $interval = (intval($this->config['handle_timeout'] ?? 60) + 2) * 1000;
-        $this->reloadTimer = \Swoole\Timer::after($interval, function () use ($channels, $remaining) {
-            $this->reloadTimer = false;
-            $this->reloadRound($channels, $remaining);
+        $recovery->timer = \Swoole\Timer::after($interval, function () use ($channels, $remaining, $recovery) {
+            $recovery->timer = false;
+            $this->reloadRound($channels, $remaining, $recovery);
         });
     }
 

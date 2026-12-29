@@ -359,6 +359,18 @@ class EloquentBuilder extends Builder
         return $fields ?: ['1'];
     }
 
+    // 框架统计时不传选列，联合查询的各分支列数可能因此不一致。
+    public function paginate(
+        ?int $perPage = null,
+        array $columns = ['*'],
+        string $pageName = 'page',
+        ?int $page = null
+    ): LengthAwarePaginatorInterface {
+        return $this->query->unions
+            ? $this->mypaginate($perPage, $columns, $pageName, $page)
+            : parent::paginate($perPage, $columns, $pageName, $page);
+    }
+
     /**
      * 重写 paginate
      * @param int|null $perPage
@@ -378,7 +390,7 @@ class EloquentBuilder extends Builder
         $perPage = $perPage ?: $this->model->getPerPage();
         $builder = $this->toBase();
         //解决group时的count效率问题
-        $total   = isset($builder->groups) ? $this->countGroups($builder, $columns) : $builder->getCountForPagination();
+        $total   = isset($builder->groups) || $builder->unions ? $this->countGroups($builder, $columns) : $builder->getCountForPagination();
         $results = $total
             ? $this->forPage($page, $perPage)
                    ->get($columns)
