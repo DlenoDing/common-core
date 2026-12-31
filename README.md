@@ -39,6 +39,10 @@ composer require dleno/common-core:~3.2.6
 php bin/hyperf.php vendor:publish dleno/common-core
 ```
 
+## 升级到 3.2.15（待发布）
+
+- **空正文请求**　`put`、`patch`、`delete` 及对应的池化请求可以传 `null`，按空正文发送。3.2.14 在 Swoole 6.3 上传 `null` 会抛 `TypeError`。
+
 ## 升级到 3.2.14
 
 - **Swoole 6.3 必须用本版本**　3.2.13 及更早版本的 HTTP 连接池（`postInternal`、`getPooled`、`postPooled`、`putPooled`、`requestPooled`、`requestSdkPooled`）不兼容 Swoole 6.3：`setData(null)` 会抛 `TypeError`，检查空闲连接的 `peek()` 会等到超时，并发时还会抛出协程冲突错误。本版本同时兼容 Swoole 6.2 和 6.3，接口和配置不变。使用连接池的项目先升级本包，再换 Swoole 6.3 的镜像。

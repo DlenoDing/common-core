@@ -270,7 +270,7 @@ final class ElasticHttpPool
             // Exactly one execute/get/post, including empty bodies and stale connections.
             if ($method === 'GET') $ok = $client->get($path);
             elseif ($method === 'POST') $ok = $client->post($path, $data);
-            else { $client->setMethod($method); $client->setData($data); $ok = $client->execute($path); }
+            else { $client->setMethod($method); $client->setData($data ?? ''); $ok = $client->execute($path); }
             $code = $client->getStatusCode();
             $responseHeaders = $client->getHeaders() ?: [];
             if ($ok === false || $code < 0 || $client->errCode !== 0) return [

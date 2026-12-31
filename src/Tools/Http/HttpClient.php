@@ -286,7 +286,8 @@ class HttpClient
                 $ok = $client->post($path, $data);
             } elseif (in_array($method, ['PUT', 'DELETE', 'PATCH'], true)) {
                 $client->setMethod($method);
-                $client->setData($data);
+                // Swoole 6.3 起 setData(null) 会抛 TypeError，null 按空正文发送。
+                $client->setData($data ?? '');
                 $ok = $client->execute($path);
             } else {
                 $query = self::buildQuery($data);

@@ -312,6 +312,27 @@ class HttpClientCurlTest extends TestCase
         $this->assertArrayHasKey('connection', $seen[0][3]);
     }
 
+    /** 正文传 null 按空正文发送；连接复用时不能带上前一次的正文 */
+    public function testNullBody(): void
+    {
+        $seen = $this->serve(static fn ($request, $response) => $response->end('ok'), function (int $port) {
+            $url = "http://127.0.0.1:$port/";
+            foreach (['put', 'patch', 'delete', 'post'] as $method) {
+                foreach ([[], self::CURL] as $options) {
+                    $this->assertSame('ok', HttpClient::$method($url, null, [], 3, $options)['body']);
+                }
+                $this->assertSame('ok', HttpClient::requestPooled($url, 'before', $method, [], 3)['body']);
+                $this->assertSame('ok', HttpClient::requestPooled($url, null, $method, [], 3)['body']);
+            }
+            ElasticHttpPool::shutdown();
+        });
+        $expected = [];
+        foreach (['PUT', 'PATCH', 'DELETE', 'POST'] as $method) {
+            array_push($expected, [$method, ''], [$method, ''], [$method, 'before'], [$method, '']);
+        }
+        $this->assertSame($expected, array_map(static fn ($item) => [$item[1], $item[2]], $seen));
+    }
+
     public function testPoolIgnoresOwnKeys(): void
     {
         $before = count(ElasticHttpPool::statistics());
