@@ -39,6 +39,10 @@ composer require dleno/common-core:~3.2.6
 php bin/hyperf.php vendor:publish dleno/common-core
 ```
 
+## 升级到 3.2.14
+
+- **Swoole 6.3 必须用本版本**　3.2.13 及更早版本的 HTTP 连接池（`postInternal`、`getPooled`、`postPooled`、`putPooled`、`requestPooled`、`requestSdkPooled`）不兼容 Swoole 6.3：`setData(null)` 会抛 `TypeError`，检查空闲连接的 `peek()` 会等到超时，并发时还会抛出协程冲突错误。本版本同时兼容 Swoole 6.2 和 6.3，接口和配置不变。使用连接池的项目先升级本包，再换 Swoole 6.3 的镜像。
+
 ## 升级到 3.2.13
 
 - **HTTP 请求**　`HttpClient` 普通及池化请求的 POST、PUT、PATCH、DELETE 将数组和普通对象编码为表单，默认用 `application/x-www-form-urlencoded`。请求头按名称忽略大小写，后传值优先，只发送一个 `Content-Type`。字符串原样发送，curl 的 `Stringable` 正文使用 `__toString()`。发送 JSON 请先序列化，仅指定 JSON 头不会把数组转成 JSON。GET 对象只取公开字段，URL 片段不参与查询。SDK 专用入口不变。

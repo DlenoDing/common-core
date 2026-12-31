@@ -10,7 +10,7 @@ import uuid
 
 root = Path(__file__).resolve().parents[2]
 vendor = Path(os.getenv('CHECK_FIXTURE', root)).resolve() / 'vendor'
-image = os.getenv('CHECK_IMAGE', 'registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.2.3')
+image = os.getenv('CHECK_IMAGE', 'registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.3.3')
 network = 'cc-check-' + uuid.uuid4().hex[:10]
 names = []
 

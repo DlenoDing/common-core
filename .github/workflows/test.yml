@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    name: PHP 8.4 / Swoole 6.2
+    name: PHP 8.4 / Swoole 6.3
     runs-on: ubuntu-latest
     # 挂住(如进程无法退出)按失败处理,避免无限等待
     timeout-minutes: 20
@@ -16,7 +16,7 @@ jobs:
 
       - name: Validate, install, lint, analyse and test
         run: |
-          docker run --rm -v "$PWD":/app -w /app registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.2.3 sh -c '
+          docker run --rm -v "$PWD":/app -w /app registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.3.3 sh -c '
             set -e
             php -v | head -1
             php --ri swoole | grep -i "^version"

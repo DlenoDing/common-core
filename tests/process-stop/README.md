@@ -6,7 +6,7 @@
 python3 tests/process-stop/run.py
 ```
 
-默认镜像与仓库 CI 一致：PHP 8.4 / Swoole 6.2.3，Composer 按包约束解析 Hyperf 3.2。可用 `STOP_CHECK_IMAGE` 指定等价镜像；`STOP_CHECK_FIXTURE` 可复用脚本先前创建的 fixture（vendor/composer.lock），不得指向业务应用依赖。`STOP_CHECK_CASES` 用逗号分隔用例名，只运行指定回归；默认执行全部。
+默认镜像与仓库 CI 一致：PHP 8.4 / Swoole 6.3.3，Composer 按包约束解析 Hyperf 3.2。可用 `STOP_CHECK_IMAGE` 指定等价镜像；`STOP_CHECK_FIXTURE` 可复用脚本先前创建的 fixture（vendor/composer.lock），不得指向业务应用依赖。`STOP_CHECK_CASES` 用逗号分隔用例名，只运行指定回归；默认执行全部。
 
 当前 checkout 以只读方式挂载 `/source`，PSR-4 优先加载当前包，反射核对源码路径。fixture 内 src 软链接只服务测试自依赖，不代表正式 Composer 安装验证。使用真实 Hyperf Provider 合并（AMQP 两种加载顺序）、DI、应用覆盖优先级、EventDispatcher、Signal 注册/注销、BootProcessListener、ConsumerManager 创建的实际 AMQP 进程及继承的 AbstractProcess::bindServer。不会以 App 覆盖或裸协程回调代替包的进程退出证明。
 

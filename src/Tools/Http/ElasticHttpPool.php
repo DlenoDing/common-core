@@ -158,11 +158,19 @@ final class ElasticHttpPool
     private function usable(Client $client): bool
     {
         if (!$client->connected) return false;
-        try { $valid = $client->socket->checkLiveness() && $client->socket->peek(1) === false; }
+        try { $valid = $client->socket->checkLiveness() && self::peekNow($client->socket) === false; }
         catch (\Throwable) { $valid = false; }
         // SSL_peek can consume a raw FIN and report differently next time; never revive this lease.
         if (!$valid) $client->close();
         return $valid;
+    }
+
+    /** Swoole 6.3 起 peek() 默认会等到超时并占用读协程，要带 MSG_DONTWAIT 才立即返回；之前的版本只接受一个参数。 */
+    private static function peekNow(\Swoole\Coroutine\Socket $socket): string|false
+    {
+        static $flags = null;
+        $flags ??= (new \ReflectionMethod($socket, 'peek'))->getNumberOfParameters() > 2;
+        return $flags ? $socket->peek(1, 0, MSG_DONTWAIT) : $socket->peek(1);
     }
 
     private function closeIdle(): void
@@ -256,7 +264,8 @@ final class ElasticHttpPool
             ]));
             $client->cookies = null;
             $client->setMethod($method);
-            $client->setData(null);
+            // 连接对象会复用，先清掉上一次的请求体；Swoole 6.3 起 setData(null) 会抛 TypeError。
+            $client->requestBody = null;
             $client->setHeaders($headers);
             // Exactly one execute/get/post, including empty bodies and stale connections.
             if ($method === 'GET') $ok = $client->get($path);

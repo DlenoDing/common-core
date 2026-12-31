@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from lifecycle_cases import lifecycle_specs, run_lifecycle_case
 
 SOURCE = Path(__file__).resolve().parents[2]
-IMAGE = os.environ.get('STOP_CHECK_IMAGE', 'registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.2.3')
+IMAGE = os.environ.get('STOP_CHECK_IMAGE', 'registry.cn-hongkong.aliyuncs.com/dleno-server/php:alp324-php84-sw6.3.3')
 ROOT = Path(tempfile.mkdtemp(prefix='common-core-stop-'))
 PREFIX = 'cc-stop-' + uuid.uuid4().hex[:8]
 NAMES = []
