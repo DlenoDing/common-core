@@ -39,7 +39,7 @@ composer require dleno/common-core:~3.2.6
 php bin/hyperf.php vendor:publish dleno/common-core
 ```
 
-## 升级到 3.2.15（待发布）
+## 升级到 3.2.15
 
 - **空正文请求**　`put`、`patch`、`delete` 及对应的池化请求可以传 `null`，按空正文发送。3.2.14 在 Swoole 6.3 上传 `null` 会抛 `TypeError`。
 
